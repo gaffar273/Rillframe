@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -16,7 +16,7 @@ namespace Cutline
 {
 partial class Desk
 {
-    TextBlock logView;
+    TextBlock logView, focusTime;
     string effectSearch = "", activeEffect = "", activeParam = "";
     static StackPanel Stack()
     {
@@ -112,6 +112,7 @@ partial class Desk
             return;
         scope = null;
         logView = null;
+        focusTime = null;
         inspector.Children.Clear();
         Ui<TextBlock>("InspectorTitle").Text = mode == "Edit"      ? "Clip inspector"
                                                : mode == "Color"   ? "Color grading"
@@ -235,6 +236,17 @@ partial class Desk
                 Histogram();
             };
             Histogram();
+            var references = Rows(timeline,"clips").Where(r => Data.Str(r,"track").StartsWith("V") && Data.Num(r,"id") != Data.Num(c,"id")).ToList();
+            if (references.Count > 0) {
+                Section(inspector,"Match shot color");
+                var chooser = Choice(references.Select(r => Timecode(Data.Num(r,"start")) + "   " + Data.Str(r,"name")));
+                inspector.Children.Add(chooser);
+                inspector.Children.Add(ButtonOf("Match to reference midpoint", delegate {
+                    var reference = references[chooser.SelectedIndex];
+                    double at = pos >= Data.Num(c,"start") && pos < Data.Num(c,"end") ? pos : (Data.Num(c,"start")+Data.Num(c,"end"))/2;
+                    Edit(Data.Obj("op","match_color","clip",selected,"at",at,"reference",(Data.Num(reference,"start")+Data.Num(reference,"end"))/2),"Match shot color");
+                }));
+            }
             Section(inspector, "Primary correction");
             var faders = new Dictionary<string, Slider>();
             foreach (string spec in new[] { "Exposure|exposure|-5|5|0", "Contrast|contrast|-100|100|0",
@@ -289,6 +301,22 @@ partial class Desk
                     : Rows(timeline, "clips")
                           .FirstOrDefault(r => Data.Str(r, "track").StartsWith("A") && Data.Get(c, "link") != null &&
                                                Data.Str(r, "link") == Data.Str(c, "link"));
+        Section(inspector,"Track mixer");
+        inspector.Children.Add(ButtonOf("Measure mix at playhead",async delegate {
+            await Work("Measuring rendered mix",async delegate {
+                var meter=await Call("measure_mix","at",pos,"duration",3);
+                string peak=Data.Get(meter,"peakDbfs")==null ? "silence" : Data.Num(meter,"peakDbfs").ToString("0.0")+" dBFS";
+                string rms=Data.Get(meter,"rmsDbfs")==null ? "silence" : Data.Num(meter,"rmsDbfs").ToString("0.0")+" dBFS";
+                Say(Timecode(Data.Num(meter,"start"))+" – "+Timecode(Data.Num(meter,"end"))+"   Peak "+peak+"   RMS "+rms+"   Full-scale samples "+Data.Str(meter,"fullScaleSamples"));
+            });
+        }));
+        foreach (var strip in Rows(timeline,"audioMixer").Where(r => Data.Str(r,"track").StartsWith("A") || Data.Str(r,"track")=="Mix")) {
+            string track = Data.Str(strip,"track");
+            var level = Fader(inspector,track,-96,12,Data.Num(strip,"db")," dB");
+            var apply = ButtonOf("Set " + track + " level",() => Edit(Data.Obj("op","track_level","track",track,"db",Math.Round(level.Value,2)),"Set " + track + " level"));
+            apply.IsEnabled = !Convert.ToBoolean(Data.Get(strip,"automated"));
+            inspector.Children.Add(apply);
+        }
         if (a == null)
         {
             Hint(inspector, "Select an audio clip on the timeline.");
@@ -505,6 +533,11 @@ partial class Desk
         if (!agent)
         {
             Section(inspector, active ? "Additional direction" : "Editing brief");
+            focusTime = Label("Playhead " + Timecode(pos), 12, Muted);
+            inspector.Children.Add(focusTime);
+            var target = Selected;
+            if (target != null)
+                Hint(inspector, "Selected " + Data.Str(target,"track") + " · " + Data.Str(target,"name") + " at " + Timecode(Data.Num(target,"start")));
             var input = new TextBox { Text = draft, MinHeight = active ? 50 : 90, MaxHeight = 150,
                 AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
                 VerticalContentAlignment = VerticalAlignment.Top,
@@ -531,6 +564,18 @@ partial class Desk
                 actions.Children.Add(ButtonOf("Run full edit", RunAgent));
             }
             inspector.Children.Add(actions);
+            if (active && plan.Length > done) {
+                var preview = ButtonOf("Preview remaining edits", PreviewPlan);
+                preview.IsEnabled = !busy && String.IsNullOrWhiteSpace(input.Text);
+                input.TextChanged += delegate { preview.IsEnabled = !busy && String.IsNullOrWhiteSpace(input.Text); };
+                inspector.Children.Add(preview);
+            }
+            if (active) {
+                var revise = ButtonOf("Update plan with direction", () => StartAgent(true));
+                revise.IsEnabled = !busy && !String.IsNullOrWhiteSpace(input.Text);
+                input.TextChanged += delegate { revise.IsEnabled = !busy && !String.IsNullOrWhiteSpace(input.Text); };
+                inspector.Children.Add(revise);
+            }
             if (!active && draft.Length == 0)
             {
                 Section(inspector, "Start from the timeline");
@@ -559,6 +604,7 @@ partial class Desk
             if (plan.Length > 0)
             {
                 Hint(inspector, done + " of " + plan.Length + " steps verified");
+                var shots = Data.Rows(shown,"shots");
                 for (int i = 0; i < plan.Length; i++)
                 {
                     var row = new DockPanel { Margin = new Thickness(0,3,0,3) };
@@ -566,10 +612,23 @@ partial class Desk
                     number.Width = 25;
                     number.VerticalAlignment = VerticalAlignment.Top;
                     row.Children.Add(number);
-                    var instruction = Label(Convert.ToString(plan[i]), 12);
+                    string description = Convert.ToString(plan[i]);
+                    if (description == "overlay_picture_keep_audio") description = "Add a picture-only cutaway";
+                    if (description == "replace_picture_keep_timing_and_audio") description = "Replace the selected picture";
+                    var instruction = Label(description, 12);
                     instruction.TextWrapping = TextWrapping.Wrap;
                     row.Children.Add(instruction);
                     inspector.Children.Add(row);
+                    var shot = i < shots.Length ? Data.Map(shots[i]) : new J();
+                    if (shot.Count > 0) {
+                        var source = Rows(timeline,"media").FirstOrDefault(m => Data.Num(m,"id") == Data.Num(shot,"item"));
+                        string name = source == null ? "Item " + Data.Str(shot,"item") : Data.Str(source,"name");
+                        string start = Data.Num(shot,"source").ToString("0.###", CultureInfo.InvariantCulture) + " s";
+                        Hint(inspector, Data.Str(shot,"op") == "cutaway"
+                            ? name + " from " + start + " for " + Timecode(Data.Num(shot,"duration")) + " over picture at " + Timecode(Data.Num(shot,"at"))
+                            : Data.Str(shot,"op")=="place" ? name+" from "+start+" for "+Timecode(Data.Num(shot,"duration"))+" at "+Timecode(Data.Num(shot,"at"))
+                            : name + " from " + start + " replaces picture in clip " + Data.Str(shot,"clip"));
+                    }
                 }
             }
             var reviews = Rows(shown, "reviews").ToList();
@@ -594,6 +653,76 @@ partial class Desk
         if (logView != null)
             logView.Text = String.Join("\n", activity.Skip(Math.Max(0, activity.Count - 14)).Reverse());
     }
+    async void PreviewPlan()
+    {
+        await Work("Rendering proposed edits", async delegate {
+            var q = Data.Obj("cmd", "preview_plan", "session", session, "config", config);
+            var result = await Engine.Call(q, msg => Dispatcher.UIThread.Invoke(() => Record(Data.Str(msg, "event"))));
+            var panel = Stack();
+            var dialog = Dialog("Review proposed edits", 640, 550, panel);
+            var mediaView = new Image { Height = 255, Stretch = Stretch.Uniform };
+            panel.Children.Add(mediaView);
+            using var media = new Playback(mediaView);
+            var playbackStatus = Label("", 11, Muted);
+            playbackStatus.TextWrapping = TextWrapping.Wrap;
+            panel.Children.Add(playbackStatus);
+            string previewPath = Data.Str(result, "path");
+            void PlayPreview()
+            {
+                if (media.Available)
+                {
+                    media.Open(previewPath);
+                    playbackStatus.Text = "";
+                }
+                else
+                {
+                    playbackStatus.Text = media.Problem;
+                }
+            }
+            media.Failed += message => playbackStatus.Text = message;
+            dialog.Opened += delegate { PlayPreview(); };
+            panel.Children.Add(ButtonOf("Replay preview", PlayPreview));
+            panel.Children.Add(ButtonOf("Show preview file", () => Platform.Reveal(previewPath)));
+            Hint(panel, "Select a change to play it in context.");
+            bool loading = false;
+            dialog.Closing += (sender,e) => { if (loading) e.Cancel = true; };
+            foreach (var step in Rows(result,"steps"))
+            {
+                double changeTime = Data.Num(step,"at");
+                var jump = ButtonOf(Timecode(changeTime) + "   " + Data.Str(step,"summary"), async delegate {
+                    loading = true;
+                    panel.IsEnabled = false;
+                    try {
+                        var range = await Call("preview_range", "preview", Data.Str(result,"preview"), "at", changeTime);
+                        previewPath = Data.Str(range, "path");
+                        PlayPreview();
+                    } catch (Exception e) { playbackStatus.Text = e.Message; }
+                    finally { loading = false; panel.IsEnabled = true; }
+                });
+                panel.Children.Add(jump);
+                var color = Data.Map(Data.Get(step,"color"));
+                if (color.Count>0)
+                    Hint(panel,"RGB histogram distance to reference (closer to zero is more alike): " + Data.Num(color,"before").ToString("0.000") + " → " + Data.Num(color,"after").ToString("0.000"));
+                foreach (string field in new[]{"mixBefore","mixAfter"}) {
+                    var meter=Data.Map(Data.Get(step,field));
+                    if (meter.Count>0) Hint(panel,(field=="mixBefore"?"Before":"After")+" at "+Timecode(Data.Num(meter,"start"))+"   RMS "+(Data.Get(meter,"rmsDbfs")==null?"silence":Data.Num(meter,"rmsDbfs").ToString("0.0")+" dBFS")+"   Full-scale samples "+Data.Str(meter,"fullScaleSamples"));
+                }
+                foreach (var excerpt in Rows(step,"sourceEvidence"))
+                {
+                    string detail = (Data.Str(excerpt,"picture") + " " + Data.Str(excerpt,"dialogue")).Trim();
+                    Hint(panel, "Source " + Data.Str(excerpt,"item") + " · " + Data.Num(excerpt,"start").ToString("0.###", CultureInfo.InvariantCulture)
+                        + " – " + Data.Num(excerpt,"end").ToString("0.###", CultureInfo.InvariantCulture) + " s" + "  " + detail);
+                }
+            }
+            panel.Children.Add(ButtonOf("Apply reviewed edits", () => dialog.Close(true), true));
+            panel.Children.Add(ButtonOf("Return to plan", () => dialog.Close(false)));
+            bool accept = await dialog.ShowDialog<bool>(w);
+            media.Close();
+            Apply(await Call(accept ? "accept_plan" : "discard_preview", "preview", Data.Str(result,"preview")));
+            Record(accept ? "Reviewed edits saved as one revision" : "Preview discarded");
+        }, true);
+    }
+
     void RunAgent()
     {
         StartAgent(false);
@@ -610,12 +739,13 @@ partial class Desk
             Say("Enter an editing brief.");
             return;
         }
+        var focus = Data.Obj("revision", (int)Data.Num(state, "head"), "at", Math.Round(pos * Fps) / Fps, "clip", Selected == null ? null : (object)selected);
         phase = "Plan";
         Switch("Assistant");
         await Work("Connecting to model", async delegate {
             BuildInspector();
             var q = Data.Obj("cmd", resume ? "resume" : "run", "session", session, "config", config,
-                             resume ? "note" : "brief", text, "plan_only", planOnly);
+                             resume ? "note" : "brief", text, "plan_only", planOnly, "focus", focus);
             if (live != null)
                 q["live"] = live;
             var r = await Engine.Call(q, msg => Dispatcher.UIThread.Invoke(delegate {
@@ -783,6 +913,17 @@ partial class Desk
         var url = win.FindControl<TextBox>("Endpoint");
         var model = win.FindControl<TextBox>("Model");
         var key = win.FindControl<TextBox>("Key");
+        var subtitles = win.FindControl<CheckBox>("ReadSubtitles");
+        subtitles.IsChecked = Convert.ToBoolean(Data.Get(config, "subtitles"));
+        var readFootage = win.FindControl<CheckBox>("ReadFootage");
+        readFootage.IsChecked = Convert.ToBoolean(Data.Get(config, "analyzeFootage"));
+        api.IsCheckedChanged += delegate {
+            if (api.IsChecked == true)
+            {
+                subtitles.IsChecked = false;
+                readFootage.IsChecked = false;
+            }
+        };
         url.Text = Data.Str(config, "base");
         model.Text = Data.Str(config, "model");
         key.Text = Data.Str(config, "key");
@@ -796,9 +937,14 @@ partial class Desk
         if (saved)
         {
             var chosen = models.SelectedItem as ComboBoxItem;
-            config = Data.Obj("mode", api.IsChecked == true ? "api" : "local", "server", Text(server).Trim(),
-                              "gguf", chosen == null ? "" : Convert.ToString(chosen.Tag), "base", Text(url).Trim(),
-                              "model", Text(model).Trim(), "key", Text(key));
+            config["mode"] = api.IsChecked == true ? "api" : "local";
+            config["server"] = Text(server).Trim();
+            config["gguf"] = chosen == null ? "" : Convert.ToString(chosen.Tag);
+            config["base"] = Text(url).Trim();
+            config["model"] = Text(model).Trim();
+            config["key"] = Text(key);
+            config["analyzeFootage"] = readFootage.IsChecked == true;
+            config["subtitles"] = subtitles.IsChecked == true;
             Save();
             Enable();
             BuildInspector();

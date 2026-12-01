@@ -594,6 +594,9 @@ partial class Desk
                 Say("Disconnected. The FilmCraft window stays open.");
             });
         }
+        Item(menu, "Transcribe selected source…", TranscribeSource);
+        Item(menu, "Find spoken phrase…", FindPhrase);
+        Item(menu, "Layer source audio…", LayerAudio);
         Item(menu, "Revision history…", RevisionDialog);
         OpenMenu(menu, "ProjectMenu");
     }
@@ -732,6 +735,68 @@ partial class Desk
             Say("FilmCraft live · Edits are visible in the linked window.");
         });
     }
+    async void TranscribeSource()
+    {
+        var selectedSource = bin.SelectedItem as ListBoxItem;
+        if (selectedSource == null) { Say("Select a media-bin source first."); return; }
+        var source = (J)selectedSource.Tag;
+        string cli = Data.Str(config, "speechCli");
+        string model = Data.Str(config, "speechModel");
+        if (!File.Exists(cli)) cli = await OpenFile("whisper.cpp runtime", Platform.Windows ? "*.exe" : "*", cli);
+        if (String.IsNullOrEmpty(cli)) return;
+        if (!File.Exists(model)) model = await OpenFile("whisper.cpp speech model", "*.bin", model);
+        if (String.IsNullOrEmpty(model)) return;
+        config["speechCli"] = cli;
+        config["speechModel"] = model;
+        Save();
+        await Work("Transcribing " + Data.Str(source, "name"), async delegate {
+            Apply(await Call("transcribe_source", "item", Data.Num(source,"id"), "speechCli",cli, "speechModel",model));
+            Say("Source transcript saved. Use Find spoken phrase to locate a passage.");
+        });
+    }
+
+    async void FindPhrase()
+    {
+        string phrase = await Ask("Find spoken phrase", "Search source transcripts and adjacent subtitle files", "");
+        if (String.IsNullOrWhiteSpace(phrase)) return;
+        await Work("Searching source dialogue", async delegate {
+            var r = await Call("find_dialogue","phrase",phrase,"subtitles",true);
+            var panel = Stack();
+            var dlg = Dialog("Source dialogue matches",600,440,panel);
+            J pick = null;
+            foreach (var match in Rows(r,"matches")) {
+                var source = Rows(timeline,"media").First(m => Data.Num(m,"id")==Data.Num(match,"item"));
+                Hint(panel,Data.Str(match,"dialogue"));
+                var choice = ButtonOf("Append " + Data.Str(source,"name") + " (" + Data.Num(match,"start").ToString("0.###") + " s to " + Data.Num(match,"end").ToString("0.###") + " s)",delegate { pick=match; dlg.Close(true); });
+                choice.IsEnabled=Data.Get(state,"task")==null;
+                panel.Children.Add(choice);
+            }
+            if (!Rows(r,"matches").Any()) Hint(panel,"No matching cue. Use a FilmCraft source transcript or a UTF-8 .vtt or .srt beside the video with the same filename stem.");
+            if (await dlg.ShowDialog<bool>(w) && pick!=null) {
+                double start=Data.Num(pick,"start");
+                Apply(await Call("edit","action",Data.Obj("op","place","item",Data.Num(pick,"item"),"at",Dur,"source",start,"duration",Data.Num(pick,"end")-start),"label","Append dialogue excerpt"));
+            }
+        });
+    }
+    async void LayerAudio()
+    {
+        var li = bin.SelectedItem as ListBoxItem;
+        if (li==null) {Say("Select a media-bin source first.");return;}
+        var source=(J)li.Tag;
+        var panel=Stack();
+        var dlg=Dialog("Layer source audio",440,410,panel);
+        Hint(panel,Data.Str(source,"name") + " at timeline " + Timecode(pos));
+        var tracks=Rows(timeline,"audioMixer").Select(r=>Data.Str(r,"track")).Where(t=>t.StartsWith("A")).ToList();
+        string next="A"+(tracks.Count+1);
+        tracks.Add(next);
+        var target=Choice(tracks,next); panel.Children.Add(target);
+        var start=Field(panel,"Source in (seconds)","0");
+        var length=Field(panel,"Duration (seconds)",Data.Num(source,"duration").ToString("R",CultureInfo.InvariantCulture));
+        panel.Children.Add(ButtonOf("Place audio",()=>dlg.Close(true)));
+        if (!await dlg.ShowDialog<bool>(w)) return;
+        try {Edit(Data.Obj("op","place_audio","item",Data.Num(source,"id"),"source",Numeric(start),"at",pos,"duration",Numeric(length),"track",ChoiceText(target)),"Layer source audio");}
+        catch (Exception e) {Say(e.Message);}
+    }
     void Append()
     {
         var li = bin.SelectedItem as ListBoxItem;
@@ -828,6 +893,7 @@ partial class Desk
     void PositionText()
     {
         Ui<TextBlock>("Time").Text = Timecode(pos);
+        if (focusTime != null) focusTime.Text = "Playhead " + Timecode(pos);
         MoveCursor();
     }
     void SchedulePreview()

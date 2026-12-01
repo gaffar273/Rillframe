@@ -244,8 +244,13 @@ pub fn inspect(p: &Path) -> Result<Value> {
         .iter()
         .flat_map(|t| t["captions"].as_array().into_iter().flatten())
         .collect::<Vec<_>>();
+    let mixer: Value =
+        serde_json::from_str(&cli(Some(p), None, &["exec", "mixer.inspect"], None)?)?;
+    let strips: Vec<_> = mixer["strips"].as_array().context("Missing audio mixer")?.iter()
+        .map(|t|json!({"track":t["ref"],"name":t["name"],"db":t["volumeDb"],"pan":t["pan"],
+            "muted":t["muted"],"solo":t["solo"],"output":t["output"],"mode":t["mode"],"volumeKeys":t["lanes"]["volume"],"automated":t["lanes"].get("volume").is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a|!a.is_empty()))})).collect();
     Ok(
-        json!({"name":s["name"],"settings":s["settings"],"duration":sec(&s["duration"]),"digest":digest(&d),"media":pool,"clips":clips,
+        json!({"audioMixer":strips,"videoTracks":s["video"].as_array().into_iter().flatten().map(|t|json!({"enabled":t["enabled"],"locked":t["locked"]})).collect::<Vec<_>>(),"name":s["name"],"settings":s["settings"],"duration":sec(&s["duration"]),"digest":digest(&d),"media":pool,"clips":clips,
         "markers":markers,"captions":captions,"captionTracks":tracks.len(),"transitions":transitions}),
     )
 }
@@ -260,6 +265,18 @@ pub enum Action {
         duration: f64,
         track: Option<String>,
         insert: Option<bool>,
+    },
+    #[serde(rename = "replace_picture")]
+    ReplacePicture {
+        clip: u64,
+        item: u64,
+        source: f64,
+    },
+    Cutaway {
+        item: u64,
+        at: f64,
+        source: f64,
+        duration: f64,
     },
     Split {
         at: f64,
@@ -279,6 +296,29 @@ pub enum Action {
     Remove {
         clip: u64,
         ripple: Option<bool>,
+    },
+    DuckTrack {
+        track: String,
+        at: f64,
+        duration: f64,
+        fade: f64,
+        reduction_db: f64,
+    },
+    TrackLevel {
+        track: String,
+        db: f64,
+    },
+    PlaceAudio {
+        item: u64,
+        source: f64,
+        at: f64,
+        duration: f64,
+        track: String,
+    },
+    MatchColor {
+        clip: u64,
+        at: f64,
+        reference: f64,
     },
     Gain {
         clip: u64,
@@ -413,6 +453,78 @@ pub fn commands(a: &Action, s: &Value) -> Result<Vec<Value>> {
             p["duration"] = json!(positive(*duration)?);
             command("timeline.place", p)
         }
+        ReplacePicture { clip, item, source } => {
+            let old = find("clips", *clip)?;
+            let media = find("media", *item)?;
+            ensure!(
+                crate::finishing::video(old) && media["type"] != "Audio",
+                "Choose a picture clip and a picture source"
+            );
+            let old_in = old["sourceIn"]
+                .as_f64()
+                .context("Missing source in point")?;
+            let span = old["sourceOut"]
+                .as_f64()
+                .context("Missing source out point")?
+                - old_in;
+            let available = media["duration"]
+                .as_f64()
+                .context("Missing media duration")?
+                - span;
+            ensure!(
+                span > 0. && *source >= 0. && *source <= available + 1e-6,
+                "Replacement does not cover the existing source span"
+            );
+            let replace = command(
+                "clip.replaceFromBin",
+                json!({"clips":[clip],"item":item,"keepSourceIn":true}),
+            );
+            let delta = time(*source)? - time(old_in.min(available.max(0.)))?;
+            if delta == 0 {
+                replace
+            } else {
+                result.push(replace);
+                command("timeline.slip", json!({"clip":clip,"delta":delta}))
+            }
+        }
+        Cutaway {
+            item,
+            at,
+            source,
+            duration,
+        } => {
+            let media = find("media", *item)?;
+            ensure!(
+                media["type"] != "Audio"
+                    && source + duration <= media["duration"].as_f64().unwrap_or(0.) + 1e-6,
+                "Choose a video excerpt within the source"
+            );
+            ensure!(
+                at + duration <= s["duration"].as_f64().unwrap_or(0.) + 1e-6,
+                "A cutaway must fit within the existing sequence"
+            );
+            let tracks = s["videoTracks"]
+                .as_array()
+                .context("Missing video tracks")?;
+            let top = format!("V{}", tracks.len());
+            let free = tracks.len() > 1
+                && tracks
+                    .last()
+                    .is_some_and(|t| t["locked"] != true && t["enabled"] != false)
+                && !s["clips"]
+                    .as_array()
+                    .context("Missing clips")?
+                    .iter()
+                    .any(|c| {
+                        c["track"] == top
+                            && c["start"].as_f64().unwrap_or(0.) < at + duration
+                            && c["end"].as_f64().unwrap_or(0.) > *at
+                    });
+            command(
+                "timeline.place",
+                json!({"item":item,"time":time(*at)?,"duration":positive(*duration)?,"sourceIn":time(*source)?,"video":true,"audio":false,"insert":false,"track":if free {top.as_str()} else {"new"}}),
+            )
+        }
         Split { at, track } => {
             if let Some(tr) = track {
                 command(
@@ -448,6 +560,161 @@ pub fn commands(a: &Action, s: &Value) -> Result<Vec<Value>> {
             command(
                 "timeline.delete",
                 json!({"clips":[clip],"ripple":ripple.unwrap_or(false)}),
+            )
+        }
+        DuckTrack {
+            track,
+            at,
+            duration,
+            fade,
+            reduction_db,
+        } => {
+            let strip = s["audioMixer"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["track"] == *track && track.starts_with('A'))
+                .context("Choose the bed audio track")?;
+            ensure!(
+                strip["mode"] == "Read",
+                "Track automation must be in Read mode"
+            );
+            ensure!(*fade>0. && 2.*fade<*duration && at+duration<=s["duration"].as_f64().unwrap_or(0.)+1e-6 && (0.1..=60.).contains(reduction_db),"Choose a range within the timeline, positive fades shorter than half the range and a 0.1–60 dB reduction");
+            let start = time(*at)?;
+            let end = time(at + duration)?;
+            let keys = strip["volumeKeys"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            ensure!(
+                !keys
+                    .iter()
+                    .any(|k| k[0].as_i64().is_some_and(|v| v > start && v < end)),
+                "Volume automation already exists inside the requested duck"
+            );
+            let mut points: Vec<_> = keys
+                .iter()
+                .filter_map(|k| Some((k[0].as_i64()?, k[1].as_f64()?)))
+                .collect();
+            points.sort_by_key(|p| p.0);
+            let baseline = |t: i64| {
+                let left = points.iter().rev().find(|p| p.0 <= t);
+                let right = points.iter().find(|p| p.0 >= t);
+                match (left, right) {
+                    (Some(a), Some(b)) if a.0 != b.0 => {
+                        a.1 + (b.1 - a.1) * (t - a.0) as f64 / (b.0 - a.0) as f64
+                    }
+                    (Some(p), _) | (_, Some(p)) => p.1,
+                    _ => strip["db"].as_f64().unwrap_or(0.),
+                }
+            };
+            for (t, drop) in [
+                (start, 0.),
+                (time(at + fade)?, *reduction_db),
+                (time(at + duration - fade)?, *reduction_db),
+                (end, 0.),
+            ] {
+                let value = baseline(t) - drop;
+                ensure!(
+                    value >= -96.,
+                    "Requested duck goes below the track fader range"
+                );
+                result.push(command(
+                    "mixer.setKeyframe",
+                    json!({"strip":track,"lane":"volume","time":t,"value":value}),
+                ));
+            }
+            return Ok(result);
+        }
+        TrackLevel { track, db } => {
+            let strip = s["audioMixer"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["track"] == *track && (track.starts_with('A') || track == "Mix"))
+                .context("Choose an existing audio track or Mix")?;
+            ensure!(
+                strip["automated"] != true,
+                "This strip has volume automation. Edit its keyframes in FilmCraft."
+            );
+            ensure!(
+                (-96.0..=12.0).contains(db),
+                "Track level must be between -96 and +12 dB"
+            );
+            command("mixer.setStrip", json!({"strip":track,"volumeDb":db}))
+        }
+        PlaceAudio {
+            item,
+            source,
+            at,
+            duration,
+            track,
+        } => {
+            let media = find("media", *item)?;
+            ensure!(
+                source + duration <= media["duration"].as_f64().unwrap_or(0.) + 1e-6,
+                "Audio range exceeds the source"
+            );
+            let tracks = s["audioMixer"].as_array().context("Missing audio mixer")?;
+            let next = format!(
+                "A{}",
+                tracks
+                    .iter()
+                    .filter(|t| t["track"].as_str().is_some_and(|r| r.starts_with('A')))
+                    .count()
+                    + 1
+            );
+            ensure!(
+                track == &next
+                    || tracks
+                        .iter()
+                        .any(|t| track.starts_with('A') && t["track"] == *track),
+                "Choose an existing audio track or the next audio track"
+            );
+            if track == &next {
+                result.push(command("sequence.addTracks", json!({"video":0,"audio":1})));
+            }
+            ensure!(
+                !s["clips"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["track"] == *track
+                        && c["start"].as_f64().unwrap_or(0.) < at + duration - 1e-8
+                        && c["end"].as_f64().unwrap_or(0.) > *at + 1e-8),
+                "This audio range overlaps an existing clip on the selected track"
+            );
+            command(
+                "timeline.place",
+                json!({"item":item,"track":track,"time":time(*at)?,"sourceIn":time(*source)?,"duration":positive(*duration)?,"video":false,"audio":true}),
+            )
+        }
+        MatchColor {
+            clip,
+            at,
+            reference,
+        } => {
+            let c = find("clips", *clip)?;
+            ensure!(
+                crate::finishing::video(c)
+                    && *at >= c["start"].as_f64().unwrap_or(0.)
+                    && *at < c["end"].as_f64().unwrap_or(0.),
+                "The target frame must fall inside the selected picture"
+            );
+            ensure!(
+                s["clips"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| crate::finishing::video(r)
+                        && r["start"].as_f64().unwrap_or(0.) <= *reference
+                        && *reference < r["end"].as_f64().unwrap_or(0.)),
+                "Choose a reference frame containing picture"
+            );
+            result.push(command("playhead.set", json!({"time":time(*at)?})));
+            command(
+                "lumetri.applyMatch",
+                json!({"clip":clip,"referenceTime":time(*reference)?}),
             )
         }
         Gain { clip, db } => {
@@ -654,6 +921,92 @@ pub fn verify(a: &Action, before: &Value, after: &Value) -> Result<()> {
             .is_some_and(|n| (n - expected).abs() <= frame + 0.000001)
     };
     let matches = match a {
+        Action::DuckTrack { track, .. } => {
+            let new = after["audioMixer"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["track"] == *track)
+                .context("Missing ducked track")?;
+            let keys = new["volumeKeys"]
+                .as_array()
+                .context("Missing volume automation")?;
+            before["clips"] == after["clips"]
+                && commands(a, before)?.iter().all(|c| {
+                    keys.iter().any(|key| {
+                        key[0] == c["params"]["time"]
+                            && key[1]
+                                .as_f64()
+                                .zip(c["params"]["value"].as_f64())
+                                .is_some_and(|(x, y)| (x - y).abs() < 0.01)
+                    })
+                })
+        }
+        Action::TrackLevel { track, db } => {
+            before["clips"] == after["clips"]
+                && after["audioMixer"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| {
+                        t["track"] == *track
+                            && t["db"].as_f64().is_some_and(|v| (v - db).abs() < 0.01)
+                    })
+                && before["audioMixer"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t["track"] != *track)
+                    .all(|t| {
+                        after["audioMixer"]
+                            .as_array()
+                            .is_some_and(|a| a.contains(t))
+                    })
+        }
+        Action::PlaceAudio {
+            item,
+            source,
+            at,
+            duration,
+            track,
+        } => {
+            let old = before["clips"]
+                .as_array()
+                .context("Missing original clips")?;
+            let ids: std::collections::HashMap<_, _> = clips
+                .iter()
+                .filter_map(|c| Some((c["id"].as_u64()?, c)))
+                .collect();
+            clips.len() == old.len() + 1
+                && old
+                    .iter()
+                    .all(|c| c["id"].as_u64().and_then(|id| ids.get(&id).copied()) == Some(c))
+                && clips.iter().any(|c| {
+                    c["item"] == *item
+                        && c["track"] == *track
+                        && close(&c["start"], *at)
+                        && close(&c["sourceIn"], *source)
+                        && close(&c["end"], at + duration)
+                })
+        }
+        Action::MatchColor { clip, .. } => {
+            let old = crate::finishing::clip(before, *clip)?;
+            let new = crate::finishing::clip(after, *clip)?;
+            let original_clips = before["clips"]
+                .as_array()
+                .context("Missing original clips")?;
+            let mut expected = old.clone();
+            expected["effects"] = new["effects"].clone();
+            crate::finishing::installed(new, "lumetri").is_some()
+                && old["effects"] != new["effects"]
+                && expected == *new
+                && before["duration"] == after["duration"]
+                && original_clips.len() == clips.len()
+                && original_clips
+                    .iter()
+                    .zip(clips)
+                    .all(|(a, b)| a["id"] == b["id"] && (a["id"] == *clip || a == b))
+        }
         Action::Grade { clip, controls } => {
             crate::finishing::installed(crate::finishing::clip(after, *clip)?, "lumetri")
                 .is_some_and(|e| {
@@ -713,6 +1066,65 @@ pub fn verify(a: &Action, before: &Value, after: &Value) -> Result<()> {
                         && (sec(&r["end"]) - at - duration).abs() <= frame
                 })
             })
+        }
+        Action::ReplacePicture { clip, item, source } => {
+            let old = crate::finishing::clip(before, *clip)?;
+            let new = crate::finishing::clip(after, *clip)?;
+            let span =
+                old["sourceOut"].as_f64().unwrap_or(0.) - old["sourceIn"].as_f64().unwrap_or(0.);
+            let old_clips = before["clips"]
+                .as_array()
+                .context("Missing original clips")?;
+            let by_id: std::collections::HashMap<_, _> = clips
+                .iter()
+                .filter_map(|c| Some((c["id"].as_u64()?, c)))
+                .collect();
+            old_clips.len() == clips.len()
+                && old_clips
+                    .iter()
+                    .filter(|c| c["id"] != *clip)
+                    .all(|c| c["id"].as_u64().and_then(|id| by_id.get(&id).copied()) == Some(c))
+                && new["item"] == *item
+                && close(&new["sourceIn"], *source)
+                && close(&new["sourceOut"], *source + span)
+                && [
+                    "start", "end", "track", "effects", "speed", "reverse", "link",
+                ]
+                .iter()
+                .all(|key| new[key] == old[key])
+                && before["duration"] == after["duration"]
+        }
+        Action::Cutaway {
+            item,
+            at,
+            source,
+            duration,
+        } => {
+            let old = before["clips"]
+                .as_array()
+                .context("Missing original clips")?;
+            let by_id: std::collections::HashMap<_, _> = clips
+                .iter()
+                .filter_map(|c| Some((c["id"].as_u64()?, c)))
+                .collect();
+            let added = clips
+                .iter()
+                .filter(|c| c["item"] == *item && close(&c["start"], *at));
+            clips.len() == old.len() + 1
+                && old
+                    .iter()
+                    .all(|c| c["id"].as_u64().and_then(|id| by_id.get(&id).copied()) == Some(c))
+                && before["duration"] == after["duration"]
+                && added.into_iter().any(|c| {
+                    !old.iter().any(|r| r["id"] == c["id"])
+                        && c["track"]
+                            .as_str()
+                            .is_some_and(|t| t.starts_with('V') && t != "V1")
+                        && close(&c["start"], *at)
+                        && close(&c["end"], at + duration)
+                        && close(&c["sourceIn"], *source)
+                        && close(&c["sourceOut"], source + duration)
+                })
         }
         Action::Place {
             item,
