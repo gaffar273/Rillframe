@@ -5,19 +5,22 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using J = System.Collections.Generic.Dictionary<string, object>;
 namespace Cutline
 {
 partial class Desk
 {
-    static BitmapSource wheelImage;
-    static BitmapSource WheelImage()
+    static WriteableBitmap wheelImage;
+    static Bitmap WheelImage()
     {
         if (wheelImage != null)
             return wheelImage;
@@ -39,8 +42,11 @@ partial class Desk
                 pixels[i + 2] = (byte)(255 * channel(5));
                 pixels[i + 3] = 255;
             }
-        wheelImage = BitmapSource.Create(size, size, 96, 96, PixelFormats.Bgra32, null, pixels, size * 4);
-        wheelImage.Freeze();
+        wheelImage = new WriteableBitmap(new PixelSize(size, size), new Vector(96, 96), PixelFormat.Bgra8888,
+                                         AlphaFormat.Premul);
+        using (var target = wheelImage.Lock())
+            for (int y = 0; y < size; y++)
+                Marshal.Copy(pixels, y * size * 4, target.Address + y * target.RowBytes, size * 4);
         return wheelImage;
     }
     void Wheels(J c, J lum)
@@ -63,9 +69,9 @@ partial class Desk
                 new Canvas { Width = 64,
                              Height = 64,
                              HorizontalAlignment = HorizontalAlignment.Center,
-                             Cursor = Cursors.Cross,
-                             Background = new ImageBrush(WheelImage()),
-                             ToolTip = "Drag to adjust " + label.ToLowerInvariant() + ". Double-click to reset." };
+                             Cursor = new Cursor(StandardCursorType.Cross),
+                             Background = new ImageBrush(WheelImage()) { Stretch = Stretch.Fill } };
+            Tip(disk, "Drag to adjust " + label.ToLowerInvariant() + ". Double-click to reset.");
             group.Children.Add(disk);
             var title = Label(label, 10, Muted);
             title.HorizontalAlignment = HorizontalAlignment.Center;
@@ -102,9 +108,10 @@ partial class Desk
             };
             Func<J> action = () => Data.Obj("op", "effect", "clip", id, "effect", "lumetri", "parameter", key, "value",
                                             new[] { Math.Round(dx, 4), Math.Round(dy, 4) });
-            disk.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            bool dragging = false;
+            disk.PointerPressed += delegate(object s, PointerPressedEventArgs e)
             {
-                if (busy)
+                if (busy || !e.GetCurrentPoint(disk).Properties.IsLeftButtonPressed)
                     return;
                 if (e.ClickCount == 2)
                 {
@@ -113,22 +120,24 @@ partial class Desk
                     Edit(action(), "Reset " + label);
                     return;
                 }
-                disk.CaptureMouse();
+                dragging = true;
+                e.Pointer.Capture(disk);
                 drag(e.GetPosition(disk));
             };
-            disk.MouseMove += delegate(object s, MouseEventArgs e)
+            disk.PointerMoved += delegate(object s, PointerEventArgs e)
             {
-                if (disk.IsMouseCaptured)
+                if (dragging)
                 {
                     drag(e.GetPosition(disk));
                     Audition(action());
                 }
             };
-            disk.MouseLeftButtonUp += delegate
+            disk.PointerReleased += delegate(object s, PointerReleasedEventArgs e)
             {
-                if (disk.IsMouseCaptured)
+                if (dragging)
                 {
-                    disk.ReleaseMouseCapture();
+                    dragging = false;
+                    e.Pointer.Capture(null);
                     Edit(action(), label + " balance");
                 }
             };
@@ -142,29 +151,33 @@ partial class Desk
         var choose = Choice(channels);
         inspector.Children.Add(choose);
         var plot =
-            new Canvas { Height = 132, Background = BrushOf("#101518"), ClipToBounds = true, Cursor = Cursors.Cross };
+            new Canvas { Height = 132, Background = BrushOf("#101518"), ClipToBounds = true,
+                         Cursor = new Cursor(StandardCursorType.Cross) };
         inspector.Children.Add(plot);
         var pts = new List<Point>();
         int picked = -1;
+        bool dragging = false;
         string key = "curve_luma";
         double width = 200, height = 132;
         Action paint = delegate
         {
-            width = Math.Max(100, plot.ActualWidth);
+            width = Math.Max(100, plot.Bounds.Width);
             plot.Children.Clear();
             for (int j = 1; j < 4; j++)
             {
-                plot.Children.Add(new Line { X1 = width * j / 4, X2 = width * j / 4, Y2 = height, Stroke = Panel });
-                plot.Children.Add(new Line { Y1 = height * j / 4, Y2 = height * j / 4, X2 = width, Stroke = Panel });
+                plot.Children.Add(new Line { StartPoint = new Point(width * j / 4, 0), EndPoint = new Point(width * j / 4, height),
+                                             Stroke = Panel, StrokeThickness = 1 });
+                plot.Children.Add(new Line { StartPoint = new Point(0, height * j / 4), EndPoint = new Point(width, height * j / 4),
+                                             Stroke = Panel, StrokeThickness = 1 });
             }
             var curve = new Polyline { Stroke = key == "curve_red"    ? BrushOf("#F49A83")
                                                 : key == "curve_blue" ? BrushOf("#91AAEF")
                                                                       : Accent,
                                        StrokeThickness = 2 };
-            foreach (var p in pts)
-                curve.Points.Add(new Point(p.X * (width - 8) + 4, 4 + (1 - p.Y) * (height - 8)));
+            var drawn = pts.Select(p => new Point(p.X * (width - 8) + 4, 4 + (1 - p.Y) * (height - 8))).ToList();
+            curve.Points = drawn;
             plot.Children.Add(curve);
-            foreach (var p in curve.Points)
+            foreach (var p in drawn)
             {
                 var dot = new Ellipse { Width = 8, Height = 8, Fill = Ink, Stroke = Panel, IsHitTestVisible = false };
                 Canvas.SetLeft(dot, p.X - 4);
@@ -201,8 +214,22 @@ partial class Desk
             paint();
         };
         load();
-        plot.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+        plot.PointerPressed += delegate(object s, PointerPressedEventArgs e)
         {
+            var props = e.GetCurrentPoint(plot).Properties;
+            if (props.IsRightButtonPressed)
+            {
+                var r = norm(e.GetPosition(plot));
+                int i = pts.FindIndex(p => Math.Abs(p.X - r.X) < .05);
+                if (i > 0 && i < pts.Count - 1)
+                {
+                    pts.RemoveAt(i);
+                    Edit(action(), "Remove curve point");
+                }
+                return;
+            }
+            if (!props.IsLeftButtonPressed)
+                return;
             var t = norm(e.GetPosition(plot));
             picked = pts.FindIndex(p => Math.Abs(p.X - t.X) < .045);
             if (picked < 0)
@@ -211,12 +238,13 @@ partial class Desk
                 pts.Sort((a, b) => a.X.CompareTo(b.X));
                 picked = pts.IndexOf(t);
             }
-            plot.CaptureMouse();
+            dragging = true;
+            e.Pointer.Capture(plot);
             paint();
         };
-        plot.MouseMove += delegate(object s, MouseEventArgs e)
+        plot.PointerMoved += delegate(object s, PointerEventArgs e)
         {
-            if (!plot.IsMouseCaptured || picked < 0)
+            if (!dragging || picked < 0)
                 return;
             var t = norm(e.GetPosition(plot));
             double x = picked == 0 ? 0
@@ -227,23 +255,14 @@ partial class Desk
             paint();
             Audition(action());
         };
-        plot.MouseLeftButtonUp += delegate
+        plot.PointerReleased += delegate(object s, PointerReleasedEventArgs e)
         {
-            if (plot.IsMouseCaptured)
+            if (dragging)
             {
-                plot.ReleaseMouseCapture();
+                dragging = false;
+                e.Pointer.Capture(null);
                 picked = -1;
                 Edit(action(), "Adjust " + ChoiceText(choose) + " curve");
-            }
-        };
-        plot.MouseRightButtonDown += delegate(object s, MouseButtonEventArgs e)
-        {
-            var t = norm(e.GetPosition(plot));
-            int i = pts.FindIndex(p => Math.Abs(p.X - t.X) < .05);
-            if (i > 0 && i < pts.Count - 1)
-            {
-                pts.RemoveAt(i);
-                Edit(action(), "Remove curve point");
             }
         };
         Hint(inspector, "Click to add a point. Drag to shape the curve. Right-click an interior point to remove it.");

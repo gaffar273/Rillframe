@@ -4,12 +4,12 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
-using System.Windows.Media;
-using System.Windows.Shapes;
-using Microsoft.Win32;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Threading;
 using J = System.Collections.Generic.Dictionary<string, object>;
 using Path = System.IO.Path;
 namespace Cutline
@@ -25,7 +25,7 @@ partial class Desk
     static void Section(Panel panel, string text)
     {
         var l = Label(text, 12, Ink);
-        l.FontWeight = FontWeights.SemiBold;
+        l.FontWeight = FontWeight.SemiBold;
         l.Margin = new Thickness(0, 11, 0, 6);
         panel.Children.Add(l);
     }
@@ -39,6 +39,7 @@ partial class Desk
     static ComboBox Choice(IEnumerable<string> names, string selected = null)
     {
         var b = new ComboBox { MinHeight = 29, Margin = new Thickness(0, 3, 0, 4),
+                               HorizontalAlignment = HorizontalAlignment.Stretch,
                                HorizontalContentAlignment = HorizontalAlignment.Stretch };
         foreach (var n in names)
             b.Items.Add(n);
@@ -62,7 +63,7 @@ partial class Desk
     static double Numeric(TextBox b)
     {
         double v;
-        if (!double.TryParse(b.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out v) || Double.IsInfinity(v) ||
+        if (!double.TryParse(Text(b), NumberStyles.Float, CultureInfo.InvariantCulture, out v) || Double.IsInfinity(v) ||
             Double.IsNaN(v))
             throw new FormatException("Enter a numeric value using a decimal point.");
         return v;
@@ -89,7 +90,7 @@ partial class Desk
     {
         var row = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
         var read = Label("", 11, Accent);
-        read.FontFamily = new FontFamily("Consolas");
+        read.FontFamily = Mono;
         DockPanel.SetDock(read, Dock.Right);
         row.Children.Add(read);
         row.Children.Add(Label(name, 12));
@@ -97,9 +98,9 @@ partial class Desk
         var slider = new Slider { Minimum = lo, Maximum = hi, Value = Math.Max(lo, Math.Min(hi, val)),
                                   Margin = new Thickness(0, 1, 0, 3), SmallChange = (hi - lo) / 100.0 };
         Action tick = () => read.Text = slider.Value.ToString("0.##", CultureInfo.InvariantCulture) + unit;
-        slider.ValueChanged += delegate
-        {
-            tick();
+        slider.PropertyChanged += (o, e) => {
+            if (e.Property == RangeBase.ValueProperty)
+                tick();
         };
         tick();
         p.Children.Add(slider);
@@ -166,7 +167,7 @@ partial class Desk
         var delta = Field(inspector, "Frame delta", "-1");
         inspector.Children.Add(ButtonOf("Ripple trim", delegate {
             int n;
-            if (!Int32.TryParse(delta.Text, out n) || n == 0)
+            if (!Int32.TryParse(Text(delta), out n) || n == 0)
             {
                 Say("Enter a nonzero frame delta.");
                 return;
@@ -184,7 +185,7 @@ partial class Desk
         var frames = Field(inspector, "Transition length (frames)", "12");
         inspector.Children.Add(ButtonOf("Apply to clip edge", delegate {
             uint n;
-            if (!UInt32.TryParse(frames.Text, out n) || n == 0)
+            if (!UInt32.TryParse(Text(frames), out n) || n == 0)
             {
                 Say("Enter a positive transition length.");
                 return;
@@ -254,8 +255,10 @@ partial class Desk
             }, true));
             foreach (var fader in faders.Values)
             {
-                fader.ValueChanged += delegate
+                fader.PropertyChanged += (o, e) =>
                 {
+                    if (e.Property != RangeBase.ValueProperty)
+                        return;
                     var values = new J();
                     foreach (var kv in faders)
                         values[kv.Key] = Math.Round(kv.Value.Value, 2);
@@ -271,7 +274,7 @@ partial class Desk
             ButtonOf("Apply look", () => Edit(Data.Obj("op", "look", "clip", selected, "preset", ChoiceText(looks)),
                                               ChoiceText(looks))));
         inspector.Children.Add(ButtonOf("Import .cube LUT…", async delegate {
-            string p = OpenFile("3D lookup table|*.cube");
+            string p = await OpenFile("3D lookup table", "*.cube");
             if (p != null)
                 await Work("Applying LUT", async delegate {
                     Apply(await Call("lut", "clip", selected, "path", p));
@@ -332,7 +335,7 @@ partial class Desk
         }
         Section(inspector, "Effect library");
         var search =
-            new TextBox { Text = effectSearch, ToolTip = "Search effects", Margin = new Thickness(0, 0, 0, 3) };
+            new TextBox { Text = effectSearch, Watermark = "Search effects", Margin = new Thickness(0, 0, 0, 3) };
         inspector.Children.Add(search);
         var choices = Choice(new string[0]);
         inspector.Children.Add(choices);
@@ -341,7 +344,7 @@ partial class Desk
         Action populate = delegate
         {
             var available =
-                defs.Where(d => Data.Str(d, "name").IndexOf(search.Text, StringComparison.OrdinalIgnoreCase) >= 0)
+                defs.Where(d => Data.Str(d, "name").IndexOf(Text(search), StringComparison.OrdinalIgnoreCase) >= 0)
                     .ToArray();
             choices.Items.Clear();
             foreach (var e in available)
@@ -399,7 +402,7 @@ partial class Desk
                 {
                     var list = Choice(Data.Rows(p, "options").Select(Convert.ToString));
                     int n = (int)Val(existing, key, Convert.ToDouble(initial));
-                    if (n >= 0 && n < list.Items.Count)
+                    if (n >= 0 && n < list.ItemCount)
                         list.SelectedIndex = n;
                     area.Children.Add(list);
                     get = () => ChoiceText(list);
@@ -414,9 +417,9 @@ partial class Desk
                     get = delegate
                     {
                         if (type == "color")
-                            return box.Text.Trim();
+                            return Text(box).Trim();
                         if (type == "point")
-                            return box.Text.Split(',')
+                            return Text(box).Split(',')
                                 .Select(s => double.Parse(s, CultureInfo.InvariantCulture))
                                 .ToArray();
                         return Numeric(box);
@@ -452,7 +455,7 @@ partial class Desk
         };
         search.TextChanged += delegate
         {
-            effectSearch = search.Text;
+            effectSearch = Text(search);
             populate();
         };
         populate();
@@ -503,20 +506,13 @@ partial class Desk
         {
             Section(inspector, active ? "Additional direction" : "Editing brief");
             var input = new TextBox { Text = draft, MinHeight = active ? 50 : 90, MaxHeight = 150,
-                AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                VerticalContentAlignment = VerticalAlignment.Top, ToolTip = "Describe source clips, timing and the cut you want." };
-            input.TextChanged += delegate { draft = input.Text; };
-            var entry = new Grid();
-            entry.Children.Add(input);
-            var hint = Label(active ? "Optional changes to the remaining work…" : "Describe the cut, timing and changes you want…", 12, Muted);
-            hint.Margin = new Thickness(10,8,10,0);
-            hint.VerticalAlignment = VerticalAlignment.Top;
-            hint.TextWrapping = TextWrapping.Wrap;
-            hint.IsHitTestVisible = false;
-            hint.Visibility = input.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-            input.TextChanged += delegate { hint.Visibility = input.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; };
-            entry.Children.Add(hint);
-            inspector.Children.Add(entry);
+                AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+                VerticalContentAlignment = VerticalAlignment.Top,
+                Watermark = active ? "Optional changes to the remaining work…" : "Describe the cut, timing and changes you want…" };
+            ScrollViewer.SetVerticalScrollBarVisibility(input, ScrollBarVisibility.Auto);
+            Tip(input, "Describe source clips, timing and the cut you want.");
+            input.TextChanged += delegate { draft = Text(input); };
+            inspector.Children.Add(input);
             var actions = new UniformGrid { Rows = 1, Margin = new Thickness(0,5,0,0), IsEnabled = !busy };
             if (active)
             {
@@ -622,7 +618,7 @@ partial class Desk
                              resume ? "note" : "brief", text, "plan_only", planOnly);
             if (live != null)
                 q["live"] = live;
-            var r = await Engine.Call(q, msg => w.Dispatcher.Invoke((Action)delegate {
+            var r = await Engine.Call(q, msg => Dispatcher.UIThread.Invoke(delegate {
                 if (msg.ContainsKey("task"))
                 {
                     state["task"] = Data.Get(msg, "task");
@@ -652,36 +648,59 @@ partial class Desk
     }
     Window Dialog(string title, double width, double height, Panel panel)
     {
-        var win = new Window { Owner = w,
-                               Title = title,
+        var win = new Window { Title = title,
                                Width = width,
                                Height = height,
                                MinWidth = Math.Min(350, width),
                                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                               ShowInTaskbar = false,
                                Background = BrushOf("#1B2023"),
                                Foreground = Ink,
-                               FontFamily = w.FontFamily,
-                               Resources = w.Resources };
+                               Icon = w.Icon };
         win.Content = new ScrollViewer { Content = panel, Margin = new Thickness(22, 14, 22, 16),
                                          VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         return win;
     }
-    string Ask(string title, string label, string initial)
+    async Task Alert(string message)
+    {
+        if (closing || !w.IsVisible)
+            return;
+        var p = Stack();
+        var win = Dialog("Rillframe", 460, 230, p);
+        var text = Label(message, 13, Ink);
+        text.TextWrapping = TextWrapping.Wrap;
+        text.TextTrimming = TextTrimming.None;
+        text.Margin = new Thickness(0, 8, 0, 14);
+        p.Children.Add(text);
+        var ok = ButtonOf("OK", () => win.Close(), true);
+        ok.IsDefault = true;
+        ok.HorizontalAlignment = HorizontalAlignment.Right;
+        ok.HorizontalContentAlignment = HorizontalAlignment.Center;
+        ok.MinWidth = 90;
+        p.Children.Add(ok);
+        await win.ShowDialog(w);
+    }
+    async Task<string> Ask(string title, string label, string initial)
     {
         var p = Stack();
         var win = Dialog(title, 390, 198, p);
         var box = Field(p, label, initial);
-        var ok = ButtonOf("Save", () => win.DialogResult = true, true);
+        string result = null;
+        var ok = ButtonOf("Save", delegate {
+            result = Text(box).Trim();
+            win.Close();
+        }, true);
         ok.IsDefault = true;
         p.Children.Add(ok);
-        win.ContentRendered += delegate
+        win.Opened += delegate
         {
             box.Focus();
             box.SelectAll();
         };
-        return win.ShowDialog() == true ? box.Text.Trim() : null;
+        await win.ShowDialog(w);
+        return result;
     }
-    void RevisionDialog()
+    async void RevisionDialog()
     {
         var p = Stack();
         var win = Dialog("Revision history", 460, 490, p);
@@ -695,7 +714,7 @@ partial class Desk
                     Restore(index);
                 }));
         }
-        win.ShowDialog();
+        await win.ShowDialog(w);
     }
     static string FileLabel(string path)
     {
@@ -705,79 +724,81 @@ partial class Desk
     static ComboBoxItem AddModelFile(ComboBox models, string path)
     {
         var item = models.Items.Cast<ComboBoxItem>().FirstOrDefault(existing =>
-            String.Equals((string)existing.Tag, path, StringComparison.OrdinalIgnoreCase));
+            String.Equals((string)existing.Tag, path, Platform.Windows ? StringComparison.OrdinalIgnoreCase
+                                                                     : StringComparison.Ordinal));
         if (item == null)
         {
-            item = new ComboBoxItem { Content = FileLabel(path), Tag = path, ToolTip = path };
+            item = new ComboBoxItem { Content = FileLabel(path), Tag = path };
+            Tip(item, path);
             models.Items.Add(item);
         }
         return item;
     }
 
-    void Settings()
+    async void Settings()
     {
-        Window win;
-        using (var stream = typeof(Desk).Assembly.GetManifestResourceStream("ModelConnection.xaml"))
-            win = (Window)System.Windows.Markup.XamlReader.Load(stream);
-        win.Resources.MergedDictionaries.Add(w.Resources);
-        win.Owner = w;
-        win.Icon = w.Icon;
-        win.Width = Math.Min(win.Width, SystemParameters.WorkArea.Width);
-        win.MaxHeight = SystemParameters.WorkArea.Height;
-        DarkTitleBar(win);
+        var win = new ModelConnectionWindow { Icon = w.Icon };
+        var screen = w.Screens.Primary;
+        if (screen != null)
+            win.MaxHeight = screen.WorkingArea.Height / screen.Scaling;
 
-        var local = (RadioButton)win.FindName("LocalMode");
-        var api = (RadioButton)win.FindName("ApiMode");
-        var localFields = (StackPanel)win.FindName("LocalFields");
-        var apiFields = (StackPanel)win.FindName("ApiFields");
-        RoutedEventHandler changeMode = delegate {
+        var local = win.FindControl<RadioButton>("LocalMode");
+        var api = win.FindControl<RadioButton>("ApiMode");
+        var localFields = win.FindControl<StackPanel>("LocalFields");
+        var apiFields = win.FindControl<StackPanel>("ApiFields");
+        Action changeMode = delegate {
             bool useApi = api.IsChecked == true;
-            localFields.Visibility = useApi ? Visibility.Collapsed : Visibility.Visible;
-            apiFields.Visibility = useApi ? Visibility.Visible : Visibility.Collapsed;
+            localFields.IsVisible = !useApi;
+            apiFields.IsVisible = useApi;
         };
-        local.Checked += changeMode;
-        api.Checked += changeMode;
+        local.IsCheckedChanged += delegate { changeMode(); };
+        api.IsCheckedChanged += delegate { changeMode(); };
         (Data.Str(config, "mode") == "api" ? api : local).IsChecked = true;
+        changeMode();
 
-        var server = (TextBox)win.FindName("Server");
-        var runtimeName = (TextBlock)win.FindName("RuntimeName");
-        runtimeName.Text = "Choose llama-server.exe";
-        server.TextChanged += delegate {
-            runtimeName.Text = String.IsNullOrWhiteSpace(server.Text) ? "Choose llama-server.exe" : FileLabel(server.Text);
-        };
+        var server = win.FindControl<TextBox>("Server");
         server.Text = Data.Str(config, "server");
-        ((Button)win.FindName("BrowseRuntime")).Click += delegate {
-            var path = OpenFile("llama-server executable|*.exe", null, win);
+        Tip(server, Platform.Windows ? "llama-server.exe from llama.cpp" : "llama-server from llama.cpp");
+        win.FindControl<Button>("BrowseRuntime").Click += async delegate {
+            var path = Platform.Windows ? await OpenFile("llama-server executable", "*.exe", Text(server), win)
+                                        : await OpenFile("llama-server executable", "llama-server*", Text(server), win);
             if (path != null)
                 server.Text = path;
         };
 
-        var models = (ComboBox)win.FindName("Models");
+        var models = win.FindControl<ComboBox>("Models");
         foreach (string file in Data.Rows(found, "ggufs").Select(Convert.ToString).Where(p => !String.IsNullOrWhiteSpace(p)))
             AddModelFile(models, file);
         string savedModel = Data.Str(config, "gguf");
         if (!String.IsNullOrWhiteSpace(savedModel))
             models.SelectedItem = AddModelFile(models, savedModel);
-        else if (models.Items.Count > 0)
+        else if (models.ItemCount > 0)
             models.SelectedIndex = 0;
-        ((Button)win.FindName("BrowseModel")).Click += delegate {
-            var path = OpenFile("GGUF language model|*.gguf", null, win);
+        win.FindControl<Button>("BrowseModel").Click += async delegate {
+            var path = await OpenFile("GGUF language model", "*.gguf", savedModel, win);
             if (path != null)
                 models.SelectedItem = AddModelFile(models, path);
         };
 
-        var url = (TextBox)win.FindName("Endpoint");
-        var model = (TextBox)win.FindName("Model");
-        var key = (PasswordBox)win.FindName("Key");
+        var url = win.FindControl<TextBox>("Endpoint");
+        var model = win.FindControl<TextBox>("Model");
+        var key = win.FindControl<TextBox>("Key");
         url.Text = Data.Str(config, "base");
         model.Text = Data.Str(config, "model");
-        key.Password = Data.Str(config, "key");
-        ((Button)win.FindName("Commit")).Click += delegate { win.DialogResult = true; };
-        if (win.ShowDialog() == true)
+        key.Text = Data.Str(config, "key");
+        bool saved = false;
+        win.FindControl<Button>("Commit").Click += delegate {
+            saved = true;
+            win.Close();
+        };
+        win.FindControl<Button>("Cancel").Click += delegate { win.Close(); };
+        await win.ShowDialog(w);
+        if (saved)
         {
-            config = Data.Obj("mode", api.IsChecked == true ? "api" : "local", "server", server.Text.Trim(),
-                              "gguf", Convert.ToString(models.SelectedValue), "base", url.Text.Trim(),
-                              "model", model.Text.Trim(), "key", key.Password);
+            var chosen = models.SelectedItem as ComboBoxItem;
+            config = Data.Obj("mode", api.IsChecked == true ? "api" : "local", "server", Text(server).Trim(),
+                              "gguf", chosen == null ? "" : Convert.ToString(chosen.Tag), "base", Text(url).Trim(),
+                              "model", Text(model).Trim(), "key", Text(key));
             Save();
             Enable();
             BuildInspector();

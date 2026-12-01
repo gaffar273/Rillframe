@@ -1,6 +1,6 @@
 # Exercises local inference against the installed FilmCraft with generated media.
 $ErrorActionPreference = 'Stop'
-$engine = (Resolve-Path (Join-Path $PSScriptRoot '..\dist\cutline-engine.exe')).Path
+$engine = (Resolve-Path (Join-Path $PSScriptRoot '..\dist\app\cutline-engine.exe')).Path
 $qa = Join-Path $env:TEMP ('Cutline-smoke-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $qa | Out-Null
 function Request-Engine($request) {

@@ -15,6 +15,31 @@ fn run(v: Value) -> Result<Value> {
     if op == "discover" {
         return Ok(model::defaults());
     }
+    if op == "resolve_status" {
+        let alive = cutline_engine::resolve::alive();
+        return Ok(json!({
+            "alive": alive,
+            "folder": cutline_engine::resolve::dir(),
+            "timeline": if alive { cutline_engine::resolve::inspect()? } else { Value::Null },
+        }));
+    }
+    if op == "resolve_ops" {
+        return cutline_engine::resolve::apply(serde_json::from_value(v["ops"].clone())?);
+    }
+    if op == "commands" {
+        // The FilmCraft commands the agent may run, optionally narrowed by a plain-language query.
+        let query = v["query"].as_str().unwrap_or("");
+        let found = if query.trim().is_empty() {
+            cutline_engine::native::catalog()?
+                .iter()
+                .filter(|c| c["id"].as_str().is_some_and(cutline_engine::native::allowed))
+                .map(|c| json!({"id":c["id"],"label":c["label"],"params":c["params"]}))
+                .collect()
+        } else {
+            cutline_engine::native::search(query, 40)?
+        };
+        return Ok(json!({ "commands": found }));
+    }
     if op == "catalog" {
         return Ok(cutline_engine::finishing::catalog()?.clone());
     }
@@ -66,6 +91,19 @@ fn run(v: Value) -> Result<Value> {
             v["existing"].as_str().map(Path::new),
         )?;
         return s.status();
+    }
+    if op == "resolve_agent" {
+        // Works in the open Resolve project; the session folder only holds the run log.
+        ensure!(dir.join("session.json").is_file(), "Missing session");
+        let pause = dir.join("pause.request");
+        if pause.exists() {
+            fs::remove_file(pause)?;
+        }
+        return cutline_engine::resolve::run(
+            &dir,
+            serde_json::from_value(v["config"].clone())?,
+            field(&v, "brief")?,
+        );
     }
     if op == "pause" {
         ensure!(dir.join("session.json").is_file(), "Missing session");
@@ -221,11 +259,21 @@ fn run(v: Value) -> Result<Value> {
             let mut imported = false;
             if op == "resolve" {
                 // fuscript runs with the SDK and Python/Lua runtime supplied by Resolve.
-                let result = (|| -> Result<()> {
+                let direct = || -> Result<()> {
                     let host =
                         editor::locate("Resolve").context("Resolve executable unavailable")?;
-                    let tool =
-                        host.with_file_name(format!("fuscript{}", std::env::consts::EXE_SUFFIX));
+                    let name = format!("fuscript{}", std::env::consts::EXE_SUFFIX);
+                    // Windows keeps fuscript beside Resolve; Linux keeps it in libs/Fusion.
+                    let tool = [
+                        host.with_file_name(&name),
+                        host.parent()
+                            .and_then(Path::parent)
+                            .map(|root| root.join("libs").join("Fusion").join(&name))
+                            .unwrap_or_default(),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .context("Resolve's fuscript is unavailable")?;
                     let mut script = tempfile::Builder::new().suffix(".lua").tempfile()?;
                     use std::io::Write;
                     writeln!(script,"local r=bmd.scriptapp('Resolve'); local pm=r and r:GetProjectManager(); local pr=pm and pm:GetCurrentProject(); local mp=pr and pr:GetMediaPool(); local t=mp and mp:ImportTimelineFromFile(os.getenv('CUTLINE_TIMELINE'), {{importSourceClips=true}}); if t then pr:SetCurrentTimeline(t); r:OpenPage('edit'); print('CUTLINE_IMPORTED') end")?;
@@ -241,17 +289,23 @@ fn run(v: Value) -> Result<Value> {
                         "No active Resolve scripting connection"
                     );
                     Ok(())
-                })();
+                };
+                // The bridge inside Resolve works in the free version; fuscript needs Studio.
+                let result = if cutline_engine::resolve::alive() {
+                    cutline_engine::resolve::call(&[json!({"op":"import_timeline","path":p})])
+                        .map(|_| ())
+                } else {
+                    direct()
+                };
                 imported = result.is_ok();
                 if !imported {
-                    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                        let transfer_dir = PathBuf::from(local).join("Cutline").join("Resolve");
-                        fs::create_dir_all(&transfer_dir)?;
-                        let pointer = tempfile::NamedTempFile::new_in(&transfer_dir)?;
-                        serde_json::to_writer(pointer.as_file(), &json!({"path":p}))?;
-                        pointer.as_file().sync_all()?;
-                        pointer.persist(transfer_dir.join("latest.json"))?;
-                    }
+                    // Read by the Rillframe Import Timeline menu script inside Resolve.
+                    let transfer_dir = cutline_engine::resolve::dir();
+                    fs::create_dir_all(&transfer_dir)?;
+                    let pointer = tempfile::NamedTempFile::new_in(&transfer_dir)?;
+                    serde_json::to_writer(pointer.as_file(), &json!({"path":p}))?;
+                    pointer.as_file().sync_all()?;
+                    pointer.persist(transfer_dir.join("latest.json"))?;
                 }
                 message=match result{Ok(())=>"Imported into the active Resolve project.".into(),Err(_)=>"Open a Resolve project and choose File > Import > Timeline to import the saved XML.".into()};
             }

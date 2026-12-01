@@ -17,15 +17,20 @@ try {
         cargo test --release --locked -- --include-ignored
         if ($LASTEXITCODE) { throw 'Engine tests failed' }
     }
-    New-Item -ItemType Directory -Force dist | Out-Null
-    Copy-Item -LiteralPath target\release\cutline-engine.exe -Destination dist\cutline-engine.exe -Force
-    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    $wpf = Join-Path (Split-Path $csc) 'WPF'
-    $sources = (Get-ChildItem -Path desktop -Filter '*.cs').FullName
-    & $csc /nologo /optimize+ /target:winexe /out:dist\Rillframe.exe /r:System.Web.Extensions.dll /r:System.Xaml.dll "/r:$wpf\PresentationFramework.dll" "/r:$wpf\PresentationCore.dll" "/r:$wpf\WindowsBase.dll" /resource:desktop\Studio.xaml,Studio.xaml /resource:desktop\ModelConnection.xaml,ModelConnection.xaml $sources
+    # The desktop app is the same Avalonia project that build.sh publishes for Linux.
+    if (!(Get-Command dotnet -ErrorAction SilentlyContinue)) {
+        throw 'Install the .NET 10 SDK (https://dotnet.microsoft.com/download), then run build.ps1 again.'
+    }
+    $app = 'dist\app'
+    if (Test-Path $app) { Remove-Item -Recurse -Force $app }
+    # Native libraries (Skia, libvlc) stay beside Rillframe.exe so libvlc finds its plugins.
+    dotnet publish desktop\Rillframe.csproj -c Release -r win-x64 --self-contained true `
+        -p:PublishSingleFile=true -o $app --nologo
     if ($LASTEXITCODE) { throw 'Desktop compilation failed' }
-    New-Item -ItemType Directory -Force dist\Sample | Out-Null
-    Get-ChildItem desktop\Sample -File | Where-Object Name -ne "Sintel.mp4" | Copy-Item -Destination dist\Sample -Force
+    Get-ChildItem $app -Filter *.pdb | Remove-Item -Force
+    Copy-Item -LiteralPath target\release\cutline-engine.exe -Destination $app -Force
+    New-Item -ItemType Directory -Force "$app\Sample" | Out-Null
+    Get-ChildItem desktop\Sample -File | Where-Object Name -ne "Sintel.mp4" | Copy-Item -Destination "$app\Sample" -Force
     if ($Setup) {
         $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
         if (!$iscc) { $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe' }

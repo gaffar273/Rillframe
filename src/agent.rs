@@ -1,7 +1,8 @@
 use crate::{
     editor::{self, Action},
     model::{Config, Model},
-    project::Session,
+    native::{self, Step},
+    project::{Session, Task},
 };
 use anyhow::{bail, ensure, Context, Result};
 use schemars::schema_for;
@@ -35,21 +36,126 @@ fn check_plan(items: &[Milestone], names: &[&str], existing: usize) -> Result<()
     Ok(())
 }
 fn progress(s: &Session, phase: &str, message: &str) {
-    println!("{}", json!({"event":message,"phase":phase,"task":s.d.task}));
+    // Lookup notes can be long and are of no use to the interface.
+    let mut task = json!(s.d.task);
+    if let Some(t) = task.as_object_mut() {
+        t.remove("notes");
+        t.remove("views");
+    }
+    println!("{}", json!({"event":message,"phase":phase,"task":task}));
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum Reply {
     Edit { action: Action },
-    Inspect { offset: usize },
-    Blocked { reason: String },
+    Inspect {
+        offset: usize,
+    },
+    Blocked {
+        reason: String,
+    },
+    /// Look up FilmCraft commands by what they do.
+    Search {
+        query: String,
+    },
+    /// Run commands on a throwaway copy to read what they report.
+    Query {
+        commands: Vec<Step>,
+    },
+    /// See frames of the cut, or of one media item, before deciding.
+    View {
+        seconds: Vec<f64>,
+        item: Option<u64>,
+    },
+}
+fn note(t: &mut Task, v: Value) {
+    t.notes.push(v);
+    let extra = t.notes.len().saturating_sub(4);
+    t.notes.drain(..extra);
+}
+/// Times spread across the picture clips of the cut, for showing the model what it looks like.
+fn spread(view: &Value, limit: usize) -> Vec<f64> {
+    let mut clips: Vec<(f64, f64)> = view["clips"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| crate::finishing::video(c))
+        .filter_map(|c| Some((c["start"].as_f64()?, c["end"].as_f64()?)))
+        .collect();
+    clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let stride = clips.len().div_ceil(limit.max(1)).max(1);
+    clips
+        .iter()
+        .step_by(stride)
+        .take(limit)
+        .map(|(a, b)| (a + b) / 2.)
+        .collect()
+}
+/// Frames for the planning and review passes: the cut if there is one, otherwise the sources.
+fn survey(s: &Session, view: &Value, limit: usize) -> (Vec<Value>, Vec<String>) {
+    let (mut labels, mut images) = (vec![], vec![]);
+    let times = spread(view, limit);
+    if !times.is_empty() {
+        if let Ok(pngs) = native::frames(&s.current(), &times) {
+            for (t, png) in times.iter().zip(pngs) {
+                labels.push(json!({"image":images.len()+1,"timelineSeconds":t}));
+                images.push(png);
+            }
+        }
+        return (labels, images);
+    }
+    for m in view["media"].as_array().into_iter().flatten() {
+        if images.len() + 2 > limit || m["type"] == "Audio" {
+            continue;
+        }
+        let (Some(id), length) = (m["id"].as_u64(), m["duration"].as_f64().unwrap_or(0.)) else {
+            continue;
+        };
+        let times = if length > 0.5 {
+            vec![length * 0.25, length * 0.75]
+        } else {
+            vec![0.]
+        };
+        if let Ok(pngs) = native::source_frames(&s.current(), id, &times) {
+            for (t, png) in times.iter().zip(pngs) {
+                labels.push(json!({"image":images.len()+1,"media":id,"name":m["name"],"sourceSeconds":t}));
+                images.push(png);
+            }
+        }
+    }
+    (labels, images)
+}
+fn transcript(s: &Session) -> Option<String> {
+    let step = Step {
+        id: "transcript.inspect".into(),
+        params: Default::default(),
+    };
+    let report = native::query(&s.current(), &[step]).ok()?;
+    let paragraphs = &report.first()?["result"]["paragraphs"];
+    if paragraphs.as_array()?.is_empty() {
+        return None;
+    }
+    Some(native::brief(
+        &[json!({"id":"transcript","result":paragraphs})],
+        3000,
+    ))
 }
 pub fn emit(s: &str) {
     println!("{}", json!({"event":s}));
 }
 
-const PLANNING:&str="Turn the brief into an ordered array of atomic editing operations. Each milestone performs exactly ONE editing action on ONE item. Put separate requested edits in separate milestones. Preserve filenames, wording and timecodes. PLACE adds a source file or excerpt from the media bin onto the timeline. Taking the first N seconds of a file is ONE place operation with duration N. TRIM adjusts the edge of a clip that is ALREADY on the timeline. SPLIT cuts a timeline clip at a position. MOVE changes a timeline clip position. MARKER names a point in time. TITLE overlays text. CAPTION adds subtitles. GRADE sets numeric Lumetri primary controls including exposure, contrast, saturation, temperature, shadows and highlights. LOOK applies a named color preset. EFFECT applies or animates a video or audio effect. MASK adds an opacity mask. TRANSITION can name an effect. Use the original specified text and timings in each instruction. Read recentEdits to avoid repeating completed work. For instructions that require unsupported operations or unseen footage, use clarify and state exactly what information is needed. Return JSON matching this schema: ";
-const EDITING:&str="Translate currentMilestone into exactly one JSON action object. Example for placing the first 2 seconds of media with id 8 uses op place, item 8, at 0, source 0 and duration 2. The media id IS the item number. Use real numeric media IDs for place.item, timeline clip IDs for other edits. For place, duration is required. For a full clip copy its duration from the inventory. Default video track is V1; audio is A1. Times are seconds. Place.at is the timeline position and source is the start within the file. Gain uses an audio clip and absolute dB. Trim uses signed frames.  You can see timeline metadata only. Return JSON matching this schema: ";
+const PLANNING: &str = "You are a senior film editor planning work for an assistant who operates the FilmCraft editor for you. Read the brief the way an editor would: decide the story order, the pacing and the finish it asks for, then write the ordered list of concrete operations that produces it. \
+RULES. Each milestone is exactly ONE operation on ONE item, written as one short sentence that states every number it needs (seconds, frames, dB, percent, track). Keep the brief's own filenames, wording and timecodes. When the brief leaves a number open, choose what a professional would (for example a 12-frame cross dissolve, music at -18 dB under speech, a 4-second title) and state it. Resolve vague references such as 'the second clip' or 'the interview' to the names in timeline. Refer to timeline clips by name and time, because clip ids change after a cut. \
+ORDER. Sequence format first, then assembly, then structural cuts, then speed, audio, transitions, colour, titles and captions, markers last. \
+OPERATIONS. PLACE adds a source file or an excerpt of it from the media bin to the timeline; the first N seconds of a file is ONE place with duration N. TRIM moves the edge of a clip already on the timeline. SPLIT cuts at a position. MOVE repositions a clip. REMOVE deletes a clip and can close the gap. SPEED, GAIN, TITLE, CAPTION, MARKER, TRANSITION, MASK and FORMAT do what they say. GRADE sets numeric primary colour controls (exposure, contrast, saturation, temperature, tint, shadows, highlights, whites, blacks). LOOK applies a named colour preset. EFFECT applies or animates a video or audio effect. \
+NATIVE is for everything else the editor can do, and may run several FilmCraft commands as one step: ripple, roll, slip and slide edits, lift and extract between in and out marks, three-point edits, adding tracks, adjustment layers, nesting, multicamera, scene-cut detection, transcription and text-based cuts, audio ducking and loudness, track mixing, keyframes, labels. possibleCommands lists catalog entries that match this brief. \
+EVIDENCE. Read recentEdits so finished work is not repeated. If frames are attached, the frames list says what each image shows; use what you see. If transcript is present, use its words and times. When the brief depends on speech or shot changes that you have not been given, plan the analysis as a native step (transcription or scene detection) and stop there: the review that follows will plan the cuts from its results. Use clarify only for something no available operation or analysis can supply, and say exactly what is missing. \
+Return JSON matching this schema: ";
+const EDITING: &str = "You operate the FilmCraft editor. Carry out currentMilestone and nothing else. Reply with ONE JSON object. \
+Normally that is the action itself: an object whose op equals operation. Use real numeric media ids for place.item and timeline clip ids for other edits, taken from timeline; never invent an id. Times are seconds. For place, at is the timeline position, source is the start within the file and duration is required (copy the media duration for a whole clip). Default tracks are V1 and A1. Gain needs an audio clip and absolute dB. Trim uses signed frames. \
+For op native, commands run in order as one step, and the playhead, selection and in/out marks carry from one command to the next. Use command ids and parameter names exactly as given in commands. Where a parameter is described as ticks, write seconds as a string such as \"12.5s\"; prefer frame or seconds parameters when the command offers them. File, import and export commands are not available. \
+If you lack something, reply with a request instead and you will be asked again with the answer in notes: {\"kind\":\"search\",\"query\":\"what you want to do\"} lists matching FilmCraft commands; {\"kind\":\"query\",\"commands\":[{\"id\":\"...\",\"params\":{}}]} runs commands on a throwaway copy and returns what they report (use it to read transcripts, bins or mixer state; nothing is saved); {\"kind\":\"view\",\"seconds\":[1.5]} shows you frames of the cut at those times, or of one media item when item is given (only when canSeeFrames is true); {\"kind\":\"inspect\",\"offset\":16} shows the next page of long timeline lists; {\"kind\":\"blocked\",\"reason\":\"...\"} stops and asks the user. Ask only for what this step needs, then act. \
+editorFeedback is what went wrong on the last attempt: fix exactly that. Return JSON matching this schema: ";
 fn object(fields: Value, required: Value) -> Value {
     json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
 }
@@ -84,6 +190,34 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
                "corrections":{"type":"array","items":milestone}}),
         json!(["verdict", "finding", "corrections"]),
     );
+    let step_schema = object(
+        json!({"id":{"type":"string","minLength":3},"params":{"type":"object"}}),
+        json!(["id"]),
+    );
+    let mut tools = vec![
+        object(
+            json!({"kind":{"const":"inspect"},"offset":{"type":"integer","minimum":0}}),
+            json!(["kind", "offset"]),
+        ),
+        object(
+            json!({"kind":{"const":"blocked"},"reason":{"type":"string","minLength":1}}),
+            json!(["kind", "reason"]),
+        ),
+        object(
+            json!({"kind":{"const":"search"},"query":{"type":"string","minLength":2}}),
+            json!(["kind", "query"]),
+        ),
+        object(
+            json!({"kind":{"const":"query"},"commands":{"type":"array","minItems":1,"maxItems":8,"items":step_schema}}),
+            json!(["kind", "commands"]),
+        ),
+    ];
+    if model.vision {
+        tools.push(object(
+            json!({"kind":{"const":"view"},"seconds":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"number","minimum":0}},"item":{"type":"integer"}}),
+            json!(["kind", "seconds"]),
+        ));
+    }
     let mut failures = 0;
     let mut view = editor::inspect(&s.current())?;
     loop {
@@ -93,6 +227,8 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
         }
         let task = s.d.task.as_ref().context("No active brief")?.clone();
         let mut window = view.clone();
+        window.as_object_mut().map(|w| w.remove("digest"));
+        let mut images: Vec<String> = vec![];
         let mut max_count = 0;
         for k in ["media", "clips", "markers", "captions", "transitions"] {
             let list = view[k].as_array().context("Invalid timeline")?;
@@ -150,9 +286,17 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
                 "Checking the saved cut against the editing brief",
             );
             context["verifiedPlan"] = json!(task.plan);
+            if let Some(text) = transcript(s) {
+                context["transcript"] = json!(text);
+            }
+            if model.vision {
+                let (labels, pngs) = survey(s, &view, 8);
+                context["frames"] = json!(labels);
+                images = pngs;
+            }
             context["previousReviews"] =
                 json!(task.reviews.iter().rev().take(3).collect::<Vec<_>>());
-            ("Review the entire original brief against this inspected timeline and verified edits. Identify concrete omissions or conflicts in the requested result. Pass only when the available metadata and verified edits support the brief. Do not request extra creative changes. For revise, supply only the missing or corrective atomic operations. For pass or input, corrections must be empty. Use input if picture or dialogue evidence is needed. State the evidence or missing information in finding. Match schema: ", review_schema.clone())
+            ("You are the senior editor checking the assistant's cut. Compare the entire original brief with the inspected timeline, the verified edits, and any attached frames and transcript. Check each request in the brief in turn: is the right material there, in the right order, at the right length, with the requested sound, colour, text and transitions. Identify concrete omissions or conflicts. If an analysis step (transcription or scene detection) has produced results that the brief's cuts still depend on, answer revise and supply those cuts now. Pass only when the evidence supports the brief. Do not request extra creative changes. For revise, supply only the missing or corrective atomic operations, each with every number it needs. For pass or input, corrections must be empty. Use input only if a decision needs picture or dialogue evidence you were not given. State the evidence or the missing information in finding. Match schema: ", review_schema.clone())
         } else if let Some(op) = operation {
             progress(
                 s,
@@ -161,6 +305,40 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
             );
             context.as_object_mut().unwrap().remove("brief");
             context.as_object_mut().unwrap().remove("priorBriefs");
+            context["canSeeFrames"] = json!(model.vision);
+            if !task.notes.is_empty() {
+                context["notes"] = json!(task.notes);
+            }
+            if op == "native" {
+                context["commands"] =
+                    json!(native::search(current.map(String::as_str).unwrap_or(""), 16)?);
+            }
+            let pending = std::mem::take(&mut s.d.task.as_mut().unwrap().views);
+            let mut shown = vec![];
+            for request in &pending {
+                let times: Vec<f64> = request["seconds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_f64)
+                    .collect();
+                let pngs = match request["item"].as_u64() {
+                    Some(item) => native::source_frames(&s.current(), item, &times),
+                    None => native::frames(&s.current(), &times),
+                };
+                match pngs {
+                    Ok(pngs) => {
+                        for (t, png) in times.iter().zip(pngs) {
+                            shown.push(json!({"image":images.len()+1,"media":request["item"],"seconds":t}));
+                            images.push(png);
+                        }
+                    }
+                    Err(e) => shown.push(json!({"unavailable":format!("{e:#}")})),
+                }
+            }
+            if !shown.is_empty() {
+                context["frames"] = json!(shown);
+            }
             if matches!(op, "look" | "effect" | "grade" | "transition") {
                 let lib = crate::finishing::catalog()?;
                 let words = current.map(|m| m.to_lowercase()).unwrap_or_default();
@@ -207,7 +385,9 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
                 .iter()
                 .find(|v| kind(v) == Some(op))
                 .context("Unknown planned operation")?;
-            let mut shape = variant.clone();
+            let mut choices = vec![variant.clone()];
+            choices.extend(tools.iter().cloned());
+            let mut shape = json!({ "anyOf": choices });
             if let Some(defs) = schema.get("definitions") {
                 shape["definitions"] = defs.clone();
             }
@@ -218,16 +398,35 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
                 "Plan",
                 "Planning the remaining edits from the brief and timeline",
             );
+            context["possibleCommands"] = json!(native::search(&task.brief, 24)?
+                .iter()
+                .map(|c| json!({"id":c["id"],"does":c["label"]}))
+                .collect::<Vec<_>>());
+            if let Some(text) = transcript(s) {
+                context["transcript"] = json!(text);
+            }
+            if model.vision {
+                let (labels, pngs) = survey(s, &view, 8);
+                context["frames"] = json!(labels);
+                images = pngs;
+            }
             (PLANNING, plan_schema.clone())
         };
         let example = if operation.is_none() && !task.reviewing {
-            r#" One valid example is {"plan":[{"instruction":"Place intro.mp4 from source 3s for 2s at timeline 0s","operation":"place"}]}. Write each instruction as a single short sentence."#
+            r#" One valid example is {"plan":[{"instruction":"Place intro.mp4 from source 3s for 2s at timeline 0s","operation":"place"},{"instruction":"Slip the intro.mp4 clip at 0s eight frames earlier","operation":"native"}]}. Write each instruction as a single short sentence."#
         } else if task.reviewing {
             r#" Example for a satisfied brief: {"corrections":[],"finding":"The requested marker is present at 1s.","verdict":"pass"}."#
+        } else if operation == Some("native") {
+            r#" Example: {"op":"native","commands":[{"id":"timeline.slip","params":{"clip":12,"deltaFrames":-8}}]}."#
         } else {
             ""
         };
-        let answer = model.ask(&format!("{prompt}{shape}.{example}"), &context, shape);
+        let answer = model.ask(
+            &format!("{prompt}{shape}.{example}"),
+            &context,
+            shape,
+            &images,
+        );
         if s.dir.join("pause.request").exists() {
             emit("Paused before applying the reply");
             return Ok(());
@@ -296,6 +495,10 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
                 progress(s, "Plan", "Edit plan saved");
                 return Ok(plan_only);
             }
+            ensure!(
+                value.get("op").is_some() || value["kind"] == "blocked" || task.probes < 8,
+                "Enough lookups for this step. Reply with the action now, or with blocked."
+            );
             let reply = if value.get("op").is_some() {
                 Reply::Edit {
                     action: serde_json::from_value(value)?,
@@ -315,7 +518,46 @@ pub fn run_mode(s: &mut Session, c: Config, plan_only: bool) -> Result<()> {
                         offset < max_count && offset != task.offset,
                         "Choose a different valid page offset"
                     );
-                    s.d.task.as_mut().unwrap().offset = offset;
+                    let t = s.d.task.as_mut().unwrap();
+                    t.offset = offset;
+                    t.probes += 1;
+                    s.save()?;
+                    Ok(false)
+                }
+                Reply::Search { query } => {
+                    progress(s, "Research", &format!("Looking up editor commands: {query}"));
+                    let found = native::search(&query, 16)?;
+                    let t = s.d.task.as_mut().unwrap();
+                    note(t, json!({"search":query,"commands":found}));
+                    t.probes += 1;
+                    t.feedback.clear();
+                    s.save()?;
+                    Ok(false)
+                }
+                Reply::Query { commands } => {
+                    progress(s, "Research", "Reading from the project");
+                    let report = native::query(&s.current(), &commands)?;
+                    let t = s.d.task.as_mut().unwrap();
+                    note(
+                        t,
+                        json!({"query":commands,"results":native::brief(&report, 3000)}),
+                    );
+                    t.probes += 1;
+                    t.feedback.clear();
+                    s.save()?;
+                    Ok(false)
+                }
+                Reply::View { seconds, item } => {
+                    ensure!(
+                        model.vision,
+                        "This model cannot see frames. Work from the timeline numbers or a query."
+                    );
+                    native::check_view(&seconds)?;
+                    progress(s, "Research", "Looking at frames");
+                    let t = s.d.task.as_mut().unwrap();
+                    t.views = vec![json!({"seconds":seconds,"item":item})];
+                    t.probes += 1;
+                    t.feedback.clear();
                     s.save()?;
                     Ok(false)
                 }

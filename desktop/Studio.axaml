@@ -1,0 +1,175 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ x:Class="Cutline.StudioWindow"
+ Title="Rillframe" Width="1440" Height="900" MinWidth="1000" MinHeight="710" Background="#101214" Foreground="#E8EBED"
+ FontSize="13" WindowStartupLocation="CenterScreen">
+ <Window.Resources>
+  <SolidColorBrush x:Key="Muted" Color="#9AABB0"/>
+  <DrawingImage x:Key="RillframeMark">
+   <DrawingImage.Drawing><DrawingGroup>
+    <GeometryDrawing Brush="#A2E6C8" Geometry="M7,0 H25 A7,7 0 0 1 32,7 V25 A7,7 0 0 1 25,32 H7 A7,7 0 0 1 0,25 V7 A7,7 0 0 1 7,0 Z"/>
+    <GeometryDrawing Brush="#142C24" Geometry="M10,8 H16 L12,24 H6 Z M20,8 H26 L22,24 H16 Z"/>
+   </DrawingGroup></DrawingImage.Drawing>
+  </DrawingImage>
+ </Window.Resources>
+ <Grid>
+ <Grid Name="Workspace" IsVisible="False">
+  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="5"/><ColumnDefinition Width="0.36*" MinWidth="324"/></Grid.ColumnDefinitions>
+  <Grid.RowDefinitions><RowDefinition Height="60"/><RowDefinition Height="*"/><RowDefinition Height="5"/><RowDefinition Height="0.57*" MinHeight="176"/><RowDefinition Height="29"/></Grid.RowDefinitions>
+  <Border Grid.ColumnSpan="3" Background="#15181B" BorderBrush="#30363A" BorderThickness="0,0,0,1"><DockPanel LastChildFill="True" Margin="15,0">
+   <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+    <Image Width="28" Height="28" Source="{StaticResource RillframeMark}"/>
+    <TextBlock FontSize="20" FontWeight="SemiBold" Margin="10,0,22,0" VerticalAlignment="Center" Text="Rillframe"/>
+    <Button Name="ProjectMenu" Background="#202529" MaxWidth="190" ToolTip.Tip="Sessions, revisions and editor handoff">Session ▾</Button>
+   </StackPanel>
+   <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+    <Button Name="Native" ToolTip.Tip="Open the complete FilmCraft editor" Background="Transparent">FilmCraft ↗</Button>
+    <Button Name="Resolve" ToolTip.Tip="Send the editable timeline to DaVinci Resolve" Background="Transparent">Resolve ↗</Button>
+    <Button Name="Settings" Background="Transparent" ToolTip.Tip="Model connection">Model</Button>
+    <Button Name="Deliver" Background="#A2E6C8" Foreground="#10251E" FontWeight="SemiBold" Padding="17,7">Export  ↗</Button>
+   </StackPanel>
+   <Button Name="SaveProjectButton" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="6,0" Background="Transparent" ToolTip.Tip="Save project and brief (Ctrl+S)">Save project</Button>
+  </DockPanel></Border>
+
+  <Grid Grid.Row="1" Margin="8,8,8,0">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="0.32*" MinWidth="166"/><ColumnDefinition Width="5"/><ColumnDefinition Width="*" MinWidth="290"/></Grid.ColumnDefinitions>
+   <Border Background="#1A1E21" CornerRadius="7"><DockPanel Margin="11,9">
+    <StackPanel DockPanel.Dock="Top">
+     <DockPanel><Button DockPanel.Dock="Right" Name="Import" ToolTip.Tip="Import source media" Padding="9,3">＋</Button><TextBlock Text="Media pool" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center"/></DockPanel>
+     <TextBox Name="MediaFilter" Text="" Margin="0,9,0,6" Watermark="⌕   Filter media" ToolTip.Tip="Filter source media"/>
+     <TextBlock Name="MediaCount" Foreground="#93A19F" FontSize="11" Margin="2,2,0,6"/>
+    </StackPanel>
+    <Button Name="Append" DockPanel.Dock="Bottom" Margin="0,7,0,0" HorizontalAlignment="Stretch">Append to timeline</Button>
+    <ListBox Name="Bin"/>
+   </DockPanel></Border>
+   <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent"/>
+   <Border Grid.Column="2" Background="#191D20" CornerRadius="7"><Grid>
+    <Grid.RowDefinitions><RowDefinition Height="39"/><RowDefinition Height="*"/><RowDefinition Height="47"/></Grid.RowDefinitions>
+    <DockPanel Margin="14,0"><TextBlock Name="Format" DockPanel.Dock="Right" Foreground="#94A1A5" FontSize="11" VerticalAlignment="Center"/><TextBlock Text="Program monitor" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center"/></DockPanel>
+    <Grid Grid.Row="1" Background="#0B0D0E" ClipToBounds="True">
+     <Image Name="Frame" Stretch="Uniform"/>
+     <Image Name="Player" IsVisible="False" Stretch="Uniform"/>
+     <StackPanel Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center">
+      <TextBlock FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center">Empty sequence</TextBlock>
+      <TextBlock Margin="0,7" Foreground="#96A2A7" HorizontalAlignment="Center">Import footage or open the sample edit.</TextBlock>
+      <Button Name="SampleButton" HorizontalAlignment="Center">Open sample edit</Button>
+     </StackPanel>
+    </Grid>
+    <Grid Grid.Row="2" Margin="12,0">
+     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+     <TextBlock Name="Time" FontFamily="Consolas, DejaVu Sans Mono, Liberation Mono, monospace" Foreground="#A4E3C9" FontSize="14" VerticalAlignment="Center"/>
+     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+      <Button Name="Back" Background="Transparent" ToolTip.Tip="Previous frame">◀│</Button>
+      <Button Name="Play" ToolTip.Tip="Play or pause sequence preview" Padding="13,5">▶</Button>
+      <Button Name="Forward" Background="Transparent" ToolTip.Tip="Next frame">│▶</Button>
+     </StackPanel>
+     <TextBlock Grid.Column="2" Name="Duration" Foreground="#97A3A9" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas, DejaVu Sans Mono, Liberation Mono, monospace" FontSize="11"/>
+    </Grid>
+   </Grid></Border>
+  </Grid>
+  <GridSplitter Grid.Row="1" Grid.RowSpan="3" Grid.Column="1" ResizeDirection="Columns" Background="Transparent"/>
+
+  <Border Grid.Row="1" Grid.RowSpan="3" Grid.Column="2" Margin="0,8,8,4" CornerRadius="7" Background="#1C2023"><DockPanel Margin="14,10">
+   <UniformGrid DockPanel.Dock="Top" Rows="1" Name="Modes" Margin="0,0,0,14"/>
+   <TextBlock DockPanel.Dock="Top" Name="InspectorTitle" FontSize="22" FontWeight="SemiBold"/>
+   <TextBlock Name="Selection" DockPanel.Dock="Top" Foreground="#A2B0B3" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,7,0,7"/>
+   <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel Name="Inspector" Margin="0,0,10,0"/></ScrollViewer>
+  </DockPanel></Border>
+
+  <GridSplitter Grid.Row="2" ResizeDirection="Rows" Background="Transparent"/>
+  <Border Grid.Row="3" Background="#191D20" CornerRadius="7" Margin="8,0,8,4"><Grid>
+   <Grid.RowDefinitions><RowDefinition Height="43"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+   <DockPanel Margin="13,0">
+    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+     <Button Name="ZoomOut" ToolTip.Tip="Zoom out">−</Button><Button Name="Fit" ToolTip.Tip="Fit entire timeline">Fit</Button><Button Name="ZoomIn" ToolTip.Tip="Zoom in">＋</Button>
+    </StackPanel>
+    <TextBlock DockPanel.Dock="Left" Text="Timeline" FontSize="15" FontWeight="SemiBold" Margin="0,0,12,0" VerticalAlignment="Center"/>
+    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+     <Button Name="Split" ToolTip.Tip="Split at playhead">Split</Button><Button Name="Marker" ToolTip.Tip="Add a marker">Marker</Button><Button Name="Undo" ToolTip.Tip="Restore the preceding revision">Undo</Button>
+    </StackPanel>
+   </DockPanel>
+   <ScrollViewer Name="TimelineScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+    <Canvas Name="Tracks" Background="#14181B" ClipToBounds="True" HorizontalAlignment="Left" VerticalAlignment="Top"/>
+   </ScrollViewer>
+  </Grid></Border>
+  <DockPanel Grid.Row="4" Grid.ColumnSpan="3" Margin="16,0">
+   <TextBlock Name="Connection" Foreground="#96B8A7" DockPanel.Dock="Right" FontSize="11" VerticalAlignment="Center"/>
+   <TextBlock Name="Status" Foreground="#9DAAAD" TextTrimming="CharacterEllipsis" FontSize="11" VerticalAlignment="Center"/>
+  </DockPanel>
+ </Grid>
+
+ <Grid Name="Launcher" Background="#101619">
+  <Grid.Styles>
+   <Style Selector="Button.project-action">
+    <Setter Property="Margin" Value="0"/>
+    <Setter Property="Padding" Value="16,0"/>
+    <Setter Property="Height" Value="36"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+   </Style>
+   <Style Selector="Button.recent">
+    <Setter Property="Margin" Value="0"/>
+    <Setter Property="Padding" Value="16,11"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+   </Style>
+   <Style Selector="Button.recent:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#263135"/><Setter Property="Opacity" Value="1"/>
+   </Style>
+   <Style Selector="Button.recent:focus-visible /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#2B3D38"/>
+   </Style>
+   <Style Selector="Button.recent:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#32453F"/><Setter Property="Opacity" Value="1"/>
+   </Style>
+  </Grid.Styles>
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+   <Grid>
+    <Border Height="58" VerticalAlignment="Top" Background="#151C20" BorderBrush="#303B3E" BorderThickness="0,0,0,1"/>
+    <Grid MaxWidth="1056" Margin="32,0" RowDefinitions="58,Auto">
+     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+      <Image Source="{StaticResource RillframeMark}" Width="28" Height="28"/>
+      <TextBlock Margin="9,0,0,0" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" Text="Rillframe"/>
+     </StackPanel>
+     <StackPanel Grid.Row="1" Margin="0,32,0,24">
+      <Grid ColumnDefinitions="0.9*,28,1.1*">
+       <StackPanel VerticalAlignment="Center">
+        <TextBlock FontSize="36" FontWeight="SemiBold" Foreground="#F1F5F4" Text="Projects"/>
+        <TextBlock Margin="0,4,0,20" FontSize="14" Foreground="#A9B8BB" Text="Start a cut or return to your timeline."/>
+        <WrapPanel>
+         <Button Name="LaunchNew" Classes="project-action" Background="#A2E6C8" Foreground="#10251E" AutomationProperties.Name="New project">
+          <StackPanel Orientation="Horizontal"><Path Width="12" Height="12" Margin="0,0,8,0" VerticalAlignment="Center" Stroke="#10251E" StrokeThickness="1.5" Data="M6,1 V11 M1,6 H11"/><TextBlock Text="New project" VerticalAlignment="Center"/></StackPanel>
+         </Button>
+         <Button Name="LaunchOpen" Classes="project-action" Margin="8,0,0,0" Content="Open project…"/>
+        </WrapPanel>
+        <Button Name="LaunchContinue" HorizontalAlignment="Left" Background="Transparent" Foreground="#A2E6C8"
+                Padding="0,5" Margin="0,8,0,0" Content="Continue last project  →"/>
+       </StackPanel>
+       <Border Grid.Column="2" Name="Cover" Height="202" CornerRadius="9" Background="#272C30" ClipToBounds="True">
+        <Border CornerRadius="9" Padding="20,16">
+         <Border.Background><LinearGradientBrush StartPoint="0%,70%" EndPoint="100%,30%">
+          <GradientStop Color="#F2141B1E" Offset="0"/><GradientStop Color="#C2141B1E" Offset="0.35"/><GradientStop Color="#17141B1E" Offset="1"/>
+         </LinearGradientBrush></Border.Background>
+         <StackPanel VerticalAlignment="Bottom">
+          <TextBlock Foreground="#D7E0DF" FontSize="12" Text="Sample project"/>
+          <TextBlock Margin="0,1,0,10" Foreground="White" FontSize="26" FontWeight="SemiBold" Text="Sintel"/>
+          <Button Name="LaunchSample" Classes="project-action" Height="32" HorizontalAlignment="Left" Content="Open sample edit  →"/>
+         </StackPanel>
+        </Border>
+       </Border>
+      </Grid>
+      <StackPanel Orientation="Horizontal" Margin="0,28,0,10">
+       <TextBlock FontSize="18" FontWeight="SemiBold" Text="Recent projects"/>
+       <TextBlock Name="RecentCount" Margin="9,0,0,0" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+      </StackPanel>
+      <Border Background="#1A2226" BorderBrush="#2C373A" BorderThickness="1" CornerRadius="8" Padding="4">
+       <StackPanel Name="RecentList"/>
+      </Border>
+      <TextBlock Name="LauncherStatus" Margin="0,12,0,0" Foreground="#A2B3B6" TextWrapping="Wrap"/>
+     </StackPanel>
+    </Grid>
+   </Grid>
+  </ScrollViewer>
+ </Grid>
+ </Grid>
+</Window>

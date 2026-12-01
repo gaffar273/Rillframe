@@ -44,6 +44,14 @@ pub struct Task {
     pub reviews: Vec<Value>,
     #[serde(default)]
     pub repair_passes: usize,
+    /// What the model looked up while working on the current step.
+    #[serde(default)]
+    pub notes: Vec<Value>,
+    /// Frames the model asked to see before its next reply.
+    #[serde(default)]
+    pub views: Vec<Value>,
+    #[serde(default)]
+    pub probes: usize,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Document {
@@ -167,20 +175,25 @@ impl Session {
         before: Option<&Value>,
     ) -> Result<Value> {
         let p = self.fresh();
-        let work = || -> Result<Value> {
-            if let Some(live) = crate::live::active() {
-                live.edit(&self.current(), &p, commands)?;
+        // Transcripts, mixer and bin changes are real edits that the timeline summary cannot show.
+        let quiet = matches!(action, Some(editor::Action::Native { commands }) if crate::native::invisible(commands));
+        let work = || -> Result<(Value, Vec<Value>)> {
+            let reports = if let Some(live) = crate::live::active() {
+                live.edit(&self.current(), &p, commands)?
             } else {
-                editor::batch(Some(&self.current()), &p, commands)?;
-            }
+                editor::batch(Some(&self.current()), &p, commands)?
+            };
             let state = editor::inspect(&p)?;
-            ensure!(before != Some(&state), "Edit produced no observable change");
+            ensure!(
+                quiet || before != Some(&state),
+                "Edit produced no observable change"
+            );
             if let (Some(a), Some(old)) = (action, before) {
                 editor::verify(a, old, &state)?;
             }
-            Ok(state)
+            Ok((state, reports))
         };
-        let state = match work() {
+        let (state, reports) = match work() {
             Ok(s) => s,
             Err(e) => {
                 let _ = fs::remove_file(p);
@@ -190,11 +203,17 @@ impl Session {
         let previous_task = self.d.task.clone();
         let previous_head = self.d.head;
         if let (Some(a), Some(t)) = (action, self.d.task.as_mut()) {
-            t.steps
-                .push(json!({"stage":t.stage,"action":a,"summary":label}));
+            let mut step = json!({"stage":t.stage,"action":a,"summary":label});
+            if matches!(a, editor::Action::Native { .. }) {
+                step["result"] = json!(crate::native::brief(&reports, 900));
+            }
+            t.steps.push(step);
             t.feedback.clear();
             t.stage += 1;
             t.offset = 0;
+            t.notes.clear();
+            t.views.clear();
+            t.probes = 0;
             t.reviewing = t.stage == t.plan.len();
         }
         self.record(&p, label);
@@ -222,6 +241,9 @@ impl Session {
             reviewing: false,
             reviews: vec![],
             repair_passes: 0,
+            notes: vec![],
+            views: vec![],
+            probes: 0,
         });
         self.d.draft.clear();
         self.save()

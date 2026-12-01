@@ -1,7 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$FFmpeg)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
-$engine=Join-Path $root 'dist\cutline-engine.exe'
+$engine=Join-Path $root 'dist\app\cutline-engine.exe'
 $qa=Join-Path $env:TEMP ('Cutline-hour-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $qa|Out-Null
 $session=Join-Path $qa 'Session'
@@ -39,6 +39,7 @@ if ($r.timeline.duration -ne 3600){throw 'Sequence duration is incorrect'}
 "Hour sequence verified. Rendering 43,200 frames in FilmCraft. QA folder $qa"
 $clock=[Diagnostics.Stopwatch]::StartNew()
 $out=Invoke-EditEngine @{cmd='export'}
-$probe=& 'C:\Program Files\ArtCraft\FilmCraft\filmcraft-cli.exe' probe $out.path | ConvertFrom-Json
+$info=Invoke-EditEngine @{cmd='discover'}
+$probe=& (Join-Path (Split-Path $info.filmcraft) 'filmcraft-cli.exe') probe $out.path | ConvertFrom-Json
 if ([Math]::Abs(($probe.duration/254016000000)-3600) -gt 0.12 -or !$probe.audio_streams -or (Get-FileHash $source).Hash -ne $hash){throw 'Final media verification failed'}
 [pscustomobject]@{seconds=$probe.duration/254016000000;width=$probe.video.width;height=$probe.video.height;elapsed_seconds=$clock.Elapsed.TotalSeconds;file=$out.path}|ConvertTo-Json
