@@ -1,6 +1,10 @@
 pub mod agent;
+pub mod dialogue;
 pub mod editor;
 pub mod finishing;
+pub mod footage;
 pub mod live;
+pub mod measure;
 pub mod model;
 pub mod project;
+pub mod proposal;

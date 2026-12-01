@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
     pub mode: String,
@@ -21,6 +21,8 @@ pub struct Config {
     pub base: String,
     pub model: String,
     pub key: String,
+    pub vision: bool,
+    pub subtitles: bool,
 }
 fn scan(p: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth == 0 {
@@ -117,7 +119,28 @@ impl Model {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let key = uid();
         let mut log = tempfile::tempfile()?;
-        let child = editor::hidden(Path::new(&c.server))
+        let mut server = editor::hidden(Path::new(&c.server));
+        if c.vision {
+            let dir = Path::new(&c.gguf).parent().context("Invalid model path")?;
+            let projectors: Vec<_> = fs::read_dir(dir)?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let name = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase();
+                    name.contains("mmproj") && name.ends_with(".gguf") && p.is_file()
+                })
+                .collect();
+            ensure!(
+                projectors.len() == 1,
+                "Reading source frames requires one matching mmproj GGUF beside the local model"
+            );
+            server.arg("--mmproj").arg(&projectors[0]);
+        }
+        let child = server
             .arg("-m")
             .arg(&c.gguf)
             .args([
@@ -176,7 +199,36 @@ impl Model {
         bail!("Model load timed out")
     }
     pub fn ask(&self, system: &str, context: &Value, schema: Value) -> Result<Value> {
-        let mut b = json!({"model":self.id,"temperature":0.1,"max_tokens":1200,"messages":[{"role":"system","content":system},{"role":"user","content":context.to_string()}]});
+        self.request(system, json!(context.to_string()), schema)
+    }
+
+    pub fn describe_frames(&self, frames: &[(f64, Vec<u8>)]) -> Result<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut parts = vec![
+            json!({"type":"text","text":"Briefly describe the visible subjects, legible words, framing, and action. Attribute changing details to their actual sample times. Only report visible details. Return JSON with a description string."}),
+        ];
+        for (seconds, frame) in frames {
+            parts.push(
+                json!({"type":"text","text":format!("Source frame at {seconds:.3} seconds")}),
+            );
+            parts.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",STANDARD.encode(frame))}}));
+        }
+        let schema = json!({"type":"object","properties":{"description":{"type":"string"}},"required":["description"],"additionalProperties":false});
+        let answer = self.request(
+            "You log source footage for an editor.",
+            json!(parts),
+            schema,
+        )?;
+        let description = answer["description"].as_str().unwrap_or("").trim();
+        ensure!(
+            !description.is_empty(),
+            "Model returned an empty shot description"
+        );
+        Ok(description.chars().take(480).collect())
+    }
+
+    fn request(&self, system: &str, content: Value, schema: Value) -> Result<Value> {
+        let mut b = json!({"model":self.id,"temperature":0.1,"max_tokens":1200,"messages":[{"role":"system","content":system},{"role":"user","content":content}]});
         if self.local {
             b["response_format"] =
                 json!({"type":"json_schema","json_schema":{"name":"edit_reply","schema":schema}});

@@ -142,9 +142,13 @@
      <TextBox Name="Model" Height="36" AutomationProperties.Name="Served model name"/>
      <TextBlock Text="API key (optional)" Style="{StaticResource FieldLabel}"/>
      <PasswordBox Name="Key" Height="36" AutomationProperties.Name="API key"/>
-     <TextBlock Text="The endpoint receives your brief and timeline metadata. The key stays in memory."
+     <TextBlock Text="The endpoint receives your brief, edit metadata and available transcript excerpts. The key stays in memory."
                 Foreground="#A5B2B5" Margin="0,8,0,0" FontSize="12" TextWrapping="Wrap"/>
     </StackPanel>
+    <CheckBox Name="ReadSubtitles" Content="Use source .vtt and .srt files in AI plans" Foreground="#D5DEDF" Margin="0,12,0,2"/>
+    <TextBlock Text="The model receives excerpts from subtitle files saved beside their source video." Foreground="#A5B2B5" FontSize="12" TextWrapping="Wrap"/>
+    <CheckBox Name="ReadFootage" Content="Analyze source footage" Foreground="#D5DEDF" Margin="0,16,0,4"/>
+    <TextBlock Text="Detect shots and describe sampled frames. Local vision needs a matching mmproj file beside the GGUF. In API mode, enabling this sends source frames to the selected endpoint." Foreground="#A5B2B5" FontSize="12" TextWrapping="Wrap"/>
    </StackPanel>
   </ScrollViewer>
  </DockPanel>

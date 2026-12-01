@@ -243,3 +243,159 @@ fn rejects_unlisted_commands_and_paths() {
         assert!(serde_json::from_value::<Action>(v).is_err());
     }
 }
+
+#[test]
+#[ignore = "requires a FilmCraft installation"]
+fn scene_revision_binds_occurrence_and_preserves_audio() {
+    use cutline_engine::{
+        project::{capture_focus, focus_context},
+        proposal,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/Sample");
+    let mut s = Session::new(&tmp.path().join("scene"), "Test scene", None).unwrap();
+    let mut view = s
+        .edit(
+            &[
+                editor::command(
+                    "file.import",
+                    json!({"paths":[assets.join("Market.mp4"),assets.join("Flight.mp4")]}),
+                ),
+                editor::command(
+                    "sequence.settings",
+                    json!({"width":320,"height":180,"fps":24}),
+                ),
+            ],
+            "Import",
+            None,
+            None,
+        )
+        .unwrap();
+    let source = view["media"][0]["id"].clone();
+    let other = view["media"][1]["id"].clone();
+    let edit = |s: &mut Session, view: &Value, spec: Value| {
+        let action: Action = serde_json::from_value(spec).unwrap();
+        s.edit(
+            &editor::commands(&action, view).unwrap(),
+            "test",
+            Some(&action),
+            Some(view),
+        )
+        .unwrap()
+    };
+    for at in [0, 3] {
+        view = edit(
+            &mut s,
+            &view,
+            json!({"op":"place","item":source,"at":at,"duration":3}),
+        );
+    }
+    let clip = view["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["track"] == "V1" && c["start"].as_f64() == Some(3.))
+        .unwrap()["id"]
+        .clone();
+    let focus = capture_focus(&s, &json!({"revision":s.d.head,"at":4.,"clip":clip})).unwrap();
+    view = edit(
+        &mut s,
+        &view,
+        json!({"op":"move","clip":clip,"at":8,"track":"V1"}),
+    );
+    assert_eq!(
+        focus_context(&focus, &view)["selected"]["currentTimeOfOriginalFrame"],
+        9.
+    );
+    assert!(capture_focus(&s, &json!({"revision":0,"at":4,"clip":clip})).is_err());
+    let removed = edit(&mut s, &view, json!({"op":"remove","clip":clip}));
+    assert!(focus_context(&focus, &removed)["selected"]["current"].is_null());
+    s.restore(s.d.head - 1).unwrap();
+    let read_audio = |session: &Session, name: &str| {
+        let wav = tmp.path().join(name);
+        editor::cli(
+            Some(&session.current()),
+            None,
+            &[
+                "export",
+                wav.to_str().unwrap(),
+                "--format",
+                "wav",
+                "--start",
+                "8",
+                "--end",
+                "11",
+            ],
+            None,
+        )
+        .unwrap();
+        let data = fs::read(wav).unwrap();
+        let mut pos = 12;
+        while pos + 8 <= data.len() {
+            let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if &data[pos..pos + 4] == b"data" {
+                return data[pos + 8..pos + 8 + size].to_vec();
+            }
+            pos += 8 + size + (size % 2);
+        }
+        panic!("Missing PCM data");
+    };
+    let original_audio = read_audio(&s, "before.wav");
+    assert!(
+        original_audio.iter().any(|b| *b != 0),
+        "Fixture must contain audible samples"
+    );
+    let head = s.d.head;
+    s.begin_focused(
+        "Add a one-second picture-only cutaway at the anchored frame",
+        focus,
+    )
+    .unwrap();
+    let task = s.d.task.as_mut().unwrap();
+    task.plan
+        .push("Overlay a one-second shot at the anchored frame".into());
+    task.operations.push("cutaway".into());
+    s.save().unwrap();
+    let mut s = {
+        let dir = s.dir.clone();
+        drop(s);
+        Session::open(&dir).unwrap()
+    };
+    let action = json!({"op":"cutaway","item":other,"source":0.5,"duration":1,"at":9});
+    let (cfg, server) = provider(vec![action.clone()], None);
+    let first = proposal::render(&s, cfg).unwrap();
+    server.join().unwrap();
+    assert!(Path::new(first["path"].as_str().unwrap()).is_file());
+    assert_eq!(editor::inspect(&s.current()).unwrap(), view);
+    let token = first["preview"].as_str().unwrap();
+    s.d.task
+        .as_mut()
+        .unwrap()
+        .brief
+        .push_str(". Hold the ending");
+    s.save().unwrap();
+    assert!(proposal::resolve(&mut s, token, true).is_err());
+    proposal::resolve(&mut s, token, false).unwrap();
+    assert_eq!(s.d.head, head);
+    let (cfg, server) = provider(vec![action], None);
+    let second = proposal::render(&s, cfg).unwrap();
+    server.join().unwrap();
+    proposal::resolve(&mut s, second["preview"].as_str().unwrap(), true).unwrap();
+    assert_eq!(read_audio(&s, "after.wav"), original_audio);
+    let after = editor::inspect(&s.current()).unwrap();
+    for old in view["clips"].as_array().unwrap() {
+        assert!(after["clips"].as_array().unwrap().contains(old));
+    }
+    assert_eq!(after["duration"], view["duration"]);
+    assert_eq!(
+        after["clips"].as_array().unwrap().len(),
+        view["clips"].as_array().unwrap().len() + 1
+    );
+    assert_eq!(s.d.history[s.d.head].parent, Some(head));
+    assert_eq!(
+        s.d.archive.last().unwrap()["task"]["steps"][0]["affected"][0]["item"],
+        other
+    );
+    s.restore(head).unwrap();
+    assert_eq!(editor::inspect(&s.current()).unwrap(), view);
+}

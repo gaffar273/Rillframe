@@ -24,15 +24,27 @@ pub fn uid() -> String {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Revision {
     pub file: String,
+    #[serde(default)]
+    pub parent: Option<usize>,
     pub label: String,
     pub at: u64,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Task {
     pub brief: String,
+    #[serde(default)]
+    pub focus: Value,
+    #[serde(default)]
+    pub directions: Vec<Value>,
+    #[serde(default)]
+    pub edit_scope: Option<String>,
     pub plan: Vec<String>,
     #[serde(default)]
     pub operations: Vec<String>,
+    #[serde(default)]
+    pub shots: Vec<Option<editor::Action>>,
+    #[serde(default)]
+    pub shot_evidence: Vec<Value>,
     pub stage: usize,
     pub steps: Vec<Value>,
     pub feedback: String,
@@ -144,8 +156,9 @@ impl Session {
     pub fn fresh(&self) -> PathBuf {
         self.dir.join(format!("{}.fcproj", uid()))
     }
-    fn record(&mut self, p: &Path, label: &str) {
+    pub(crate) fn record(&mut self, p: &Path, label: &str) {
         self.d.history.push(Revision {
+            parent: (!self.d.history.is_empty()).then_some(self.d.head),
             file: p.file_name().unwrap().to_string_lossy().into(),
             label: label.into(),
             at: now(),
@@ -166,9 +179,33 @@ impl Session {
         action: Option<&editor::Action>,
         before: Option<&Value>,
     ) -> Result<Value> {
+        self.edit_with_evidence(commands, label, action, before, Value::Null)
+    }
+
+    pub fn edit_with_evidence(
+        &mut self,
+        commands: &[Value],
+        label: &str,
+        action: Option<&editor::Action>,
+        before: Option<&Value>,
+        evidence: Value,
+    ) -> Result<Value> {
         let p = self.fresh();
         let work = || -> Result<Value> {
             if let Some(live) = crate::live::active() {
+                if let (
+                    Some(
+                        a
+                        @ (editor::Action::Cutaway { .. } | editor::Action::ReplacePicture { .. }),
+                    ),
+                    Some(original),
+                ) = (action, before)
+                {
+                    let scratch = tempfile::tempdir_in(&self.dir)?;
+                    let checked = scratch.path().join("preflight.fcproj");
+                    editor::batch(Some(&self.current()), &checked, commands)?;
+                    editor::verify(a, original, &editor::inspect(&checked)?)?;
+                }
                 live.edit(&self.current(), &p, commands)?;
             } else {
                 editor::batch(Some(&self.current()), &p, commands)?;
@@ -190,8 +227,20 @@ impl Session {
         let previous_task = self.d.task.clone();
         let previous_head = self.d.head;
         if let (Some(a), Some(t)) = (action, self.d.task.as_mut()) {
-            t.steps
-                .push(json!({"stage":t.stage,"action":a,"summary":label}));
+            let old: std::collections::HashMap<_, _> = before
+                .and_then(|v| v["clips"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|c| Some((c["id"].as_u64()?, c)))
+                .collect();
+            let affected: Vec<_> = state["clips"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["id"].as_u64().and_then(|id| old.get(&id).copied()) != Some(*c))
+                .map(occurrence)
+                .collect();
+            t.steps.push(json!({"stage":t.stage,"action":a,"summary":label,"revision":self.d.history.len(),"affected":affected,"sourceEvidence":evidence}));
             t.feedback.clear();
             t.stage += 1;
             t.offset = 0;
@@ -208,12 +257,20 @@ impl Session {
         Ok(state)
     }
     pub fn begin(&mut self, brief: &str) -> Result<()> {
+        self.begin_focused(brief, Value::Null)
+    }
+    pub fn begin_focused(&mut self, brief: &str, focus: Value) -> Result<()> {
         self.idle()?;
         ensure!(!brief.trim().is_empty(), "Enter an editing brief");
         self.d.task = Some(Task {
             brief: brief.into(),
+            focus,
+            directions: vec![],
+            edit_scope: None,
             plan: vec![],
             operations: vec![],
+            shots: vec![],
+            shot_evidence: vec![],
             stage: 0,
             steps: vec![],
             feedback: String::new(),
@@ -261,6 +318,19 @@ impl Session {
                 &staging.path().join(&revision.file),
             )?;
         }
+        let cache = self.dir.join("footage-index");
+        if cache.is_dir() {
+            let target = staging.path().join("footage-index");
+            fs::create_dir(&target)?;
+            for entry in fs::read_dir(cache)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file()
+                    && entry.path().extension().is_some_and(|e| e == "json")
+                {
+                    fs::copy(entry.path(), target.join(entry.file_name()))?;
+                }
+            }
+        }
         let mut manifest = json!(&self.d);
         manifest["draft"] = json!(draft);
         fs::write(
@@ -291,4 +361,79 @@ impl Session {
         self.record(&next, "Imported edited FilmCraft project");
         self.save()
     }
+}
+
+pub fn occurrence(c: &Value) -> Value {
+    json!({"clip":c["id"],"item":c["item"],"track":c["track"],"name":c["name"],"start":c["start"],"end":c["end"],"sourceIn":c["sourceIn"],"sourceOut":c["sourceOut"],"speed":c["speed"],"reverse":c["reverse"]})
+}
+
+pub fn capture_focus(s: &Session, input: &Value) -> Result<Value> {
+    if input.is_null() {
+        return Ok(Value::Null);
+    }
+    ensure!(
+        input["revision"] == s.d.head,
+        "The timeline changed. Refresh before directing this cut."
+    );
+    let view = editor::inspect(&s.current())?;
+    let at = input["at"].as_f64().context("Missing playhead")?;
+    ensure!(
+        (0. ..=view["duration"].as_f64().unwrap_or(0.) + 1e-6).contains(&at),
+        "Playhead outside sequence"
+    );
+    let clips = view["clips"].as_array().context("Missing timeline")?;
+    let selected = if let Some(id) = input["clip"].as_u64() {
+        Some(occurrence(
+            clips
+                .iter()
+                .find(|c| c["id"] == id)
+                .context("Selection is no longer in this revision")?,
+        ))
+    } else {
+        None
+    };
+    let under: Vec<_> = clips
+        .iter()
+        .filter(|c| c["start"].as_f64().unwrap_or(0.) <= at && at < c["end"].as_f64().unwrap_or(0.))
+        .map(occurrence)
+        .collect();
+    Ok(json!({"revision":s.d.head,"at":at,"selected":selected,"atPlayhead":under}))
+}
+
+pub fn focus_context(focus: &Value, view: &Value) -> Value {
+    if focus.is_null() {
+        return Value::Null;
+    }
+    let at = focus["at"].as_f64().unwrap_or(0.);
+    let resolve = |old: &Value| {
+        let current = view["clips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["id"] == old["clip"] && c["item"] == old["item"]);
+        let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.);
+        let mut mapped = None;
+        if let Some(c) = current {
+            if f(old, "start") <= at && at < f(old, "end") && f(c, "speed") > 0. {
+                let delta = (at - f(old, "start")) * f(old, "speed");
+                let src = if old["reverse"] == true {
+                    f(old, "sourceOut") - delta
+                } else {
+                    f(old, "sourceIn") + delta
+                };
+                let offset = if c["reverse"] == true {
+                    f(c, "sourceOut") - src
+                } else {
+                    src - f(c, "sourceIn")
+                };
+                let now = f(c, "start") + offset / f(c, "speed");
+                if now >= f(c, "start") && now < f(c, "end") {
+                    mapped = Some(now);
+                }
+            }
+        }
+        json!({"original":old,"current":current.map(occurrence),"currentTimeOfOriginalFrame":mapped})
+    };
+    json!({"revision":focus["revision"],"originalPlayhead":at,"selected":focus.get("selected").filter(|v|!v.is_null()).map(resolve),
+        "atPlayhead":focus["atPlayhead"].as_array().into_iter().flatten().map(resolve).collect::<Vec<_>>()})
 }

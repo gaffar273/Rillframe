@@ -11,7 +11,9 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 }
 fn run(v: Value) -> Result<Value> {
     let op = field(&v, "cmd")?;
-    cutline_engine::live::configure(&v["live"])?;
+    if op != "preview_plan" {
+        cutline_engine::live::configure(&v["live"])?;
+    }
     if op == "discover" {
         return Ok(model::defaults());
     }
@@ -75,6 +77,43 @@ fn run(v: Value) -> Result<Value> {
     let mut s = Session::open(&dir)?;
     match op {
         "status" => return s.status(),
+        "measure_mix" => {
+            let start = v["at"].as_f64().context("Missing start time")?;
+            let end = (start + v["duration"].as_f64().unwrap_or(3.)).min(
+                editor::inspect(&s.current())?["duration"]
+                    .as_f64()
+                    .unwrap_or(0.),
+            );
+            return cutline_engine::measure::mix(&s.current(), start, end);
+        }
+        "compare_frames" => {
+            let at = v["at"].as_f64().context("Missing target time")?;
+            let reference = v["reference"].as_f64().context("Missing reference time")?;
+            let duration = editor::inspect(&s.current())?["duration"]
+                .as_f64()
+                .unwrap_or(0.);
+            ensure!(
+                at >= 0. && at < duration && reference >= 0. && reference < duration,
+                "Frame outside timeline"
+            );
+            return Ok(
+                json!({"rgbDistance":cutline_engine::measure::color_delta(&s.current(),at,reference)?}),
+            );
+        }
+
+        "transcribe_source" => {
+            cutline_engine::dialogue::transcribe(
+                &mut s,
+                v["item"].as_u64().context("Select a source")?,
+                Path::new(field(&v, "speechCli")?),
+                Path::new(field(&v, "speechModel")?),
+            )?;
+        }
+        "find_dialogue" => {
+            return Ok(
+                json!({"matches":cutline_engine::dialogue::search(&s,field(&v,"phrase")?,v["subtitles"]==true)?}),
+            )
+        }
         "save" => {
             s.d.draft = field(&v, "draft")?.to_owned();
             s.save()?;
@@ -144,6 +183,8 @@ fn run(v: Value) -> Result<Value> {
             if let Some(t) = s.d.task.as_mut() {
                 t.plan.truncate(t.stage);
                 t.operations.truncate(t.stage);
+                t.shots.truncate(t.stage);
+                t.shot_evidence.truncate(t.stage);
                 t.reviewing = false;
                 t.repair_passes = 0;
                 t.feedback.clear();
@@ -158,13 +199,22 @@ fn run(v: Value) -> Result<Value> {
         }
         "run" | "resume" => {
             if op == "run" {
-                s.begin(field(&v, "brief")?)?;
+                let focus = cutline_engine::project::capture_focus(&s, &v["focus"])?;
+                s.begin_focused(field(&v, "brief")?, focus)?;
             } else if let Some(note) = v["note"].as_str().filter(|v| !v.trim().is_empty()) {
+                let focus = cutline_engine::project::capture_focus(&s, &v["focus"])?;
                 let t = s.d.task.as_mut().context("No active brief")?;
+                t.directions.push(json!({"note":note,"previousFocus":t.focus,"previousPendingPlan":&t.plan[t.stage..],"newFocus":focus}));
+                if !focus.is_null() {
+                    t.focus = focus;
+                }
+                t.edit_scope = None;
                 t.brief.push_str("\nUser clarification: ");
                 t.brief.push_str(note);
                 t.plan.truncate(t.stage);
                 t.operations.truncate(t.stage);
+                t.shots.truncate(t.stage);
+                t.shot_evidence.truncate(t.stage);
                 t.reviewing = false;
                 t.repair_passes = 0;
                 t.offset = 0;
@@ -181,6 +231,26 @@ fn run(v: Value) -> Result<Value> {
                 serde_json::from_value(v["config"].clone())?,
                 v["plan_only"] == true,
             )?;
+        }
+        "preview_plan" => {
+            let pause = dir.join("pause.request");
+            if pause.exists() {
+                fs::remove_file(pause)?;
+            }
+            return cutline_engine::proposal::render(
+                &s,
+                serde_json::from_value(v["config"].clone())?,
+            );
+        }
+        "preview_range" => {
+            return cutline_engine::proposal::preview_range(
+                &s,
+                field(&v, "preview")?,
+                v["at"].as_f64().context("Missing preview time")?,
+            )
+        }
+        "accept_plan" | "discard_preview" => {
+            cutline_engine::proposal::resolve(&mut s, field(&v, "preview")?, op == "accept_plan")?;
         }
         "end" => s.finish("Ended by editor")?,
         "restore" => s.restore(v["index"].as_u64().context("Select a revision")? as usize)?,
