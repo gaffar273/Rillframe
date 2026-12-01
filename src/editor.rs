@@ -11,6 +11,7 @@ use std::{
 
 pub const TICKS: f64 = 254016000000.0;
 pub fn hidden(exe: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut c = Command::new(exe);
     #[cfg(windows)]
     {
@@ -19,13 +20,19 @@ pub fn hidden(exe: &Path) -> Command {
     }
     c
 }
+/// Find an external program: `<NAME>_PATH` first, then the usual install locations for this
+/// platform, then the folder holding the engine, then PATH.
 pub fn locate(name: &str) -> Option<PathBuf> {
-    let file = format!("{}{}", name, env::consts::EXE_SUFFIX);
-    let mut dirs = vec![];
     let key = format!("{}_PATH", name.to_uppercase().replace('-', "_"));
     if let Some(p) = env::var_os(key).map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
     }
+    // Linux file names are case-sensitive and Resolve's binary there is `resolve`.
+    let mut files = vec![format!("{}{}", name, env::consts::EXE_SUFFIX)];
+    if cfg!(not(windows)) && name != name.to_lowercase() {
+        files.push(name.to_lowercase());
+    }
+    let mut dirs = vec![];
     let sub = match name {
         "llama-server" => "PiLocal/llama",
         "Resolve" => "Blackmagic Design/DaVinci Resolve",
@@ -40,9 +47,29 @@ pub fn locate(name: &str) -> Option<PathBuf> {
             dirs.push(p.join(sub));
         }
     }
+    if cfg!(not(windows)) {
+        let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        match name {
+            "Resolve" => dirs.push("/opt/resolve/bin".into()),
+            "llama-server" => {
+                dirs.push(home.join(".local/opt/llama/bin"));
+                dirs.push(home.join(".local/opt/llama.cpp/build/bin"));
+                dirs.push(home.join("llama.cpp/build/bin"));
+            }
+            _ => {
+                dirs.push(home.join(".local/opt/filmcraft/bin"));
+                dirs.push("/opt/filmcraft/bin".into());
+                dirs.push("/opt/ArtCraft/FilmCraft".into());
+            }
+        }
+        dirs.push(home.join(".local/bin"));
+    }
+    if let Some(own) = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        dirs.push(own);
+    }
     dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     dirs.into_iter()
-        .map(|p| p.join(&file))
+        .flat_map(|d| files.iter().map(move |f| d.join(f)).collect::<Vec<_>>())
         .find(|p| p.is_file())
 }
 pub fn cli(
@@ -119,15 +146,36 @@ pub fn save_copy(source: &Path, target: &Path) -> Result<()> {
     );
     Ok(())
 }
-pub fn batch(project: Option<&Path>, target: &Path, commands: &[Value]) -> Result<()> {
+/// Runs the commands in order and returns what each one reported.
+pub fn batch(project: Option<&Path>, target: &Path, commands: &[Value]) -> Result<Vec<Value>> {
     let mut lines = commands
         .iter()
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
     lines.push('\n');
-    cli(project, Some(target), &["run", "-"], Some(&lines))?;
-    Ok(())
+    Ok(reports(&cli(project, Some(target), &["run", "-"], Some(&lines))?))
+}
+pub fn reports(output: &str) -> Vec<Value> {
+    output
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+/// A fingerprint of everything in the sequence and bins except where the cursor is.
+fn digest(d: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut sequence = d["sequence"].clone();
+    if let Some(map) = sequence.as_object_mut() {
+        for key in ["playhead", "selection", "gapSelection", "transitionSelection", "split"] {
+            map.remove(key);
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sequence.to_string().hash(&mut h);
+    // The root bin is named after the revision file, so only its contents count.
+    d["project"]["root"]["children"].to_string().hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 fn sec(v: &Value) -> f64 {
     v.as_f64().unwrap_or_default() / TICKS
@@ -183,7 +231,7 @@ pub fn inspect(p: &Path) -> Result<Value> {
         .flat_map(|t| t["captions"].as_array().into_iter().flatten())
         .collect::<Vec<_>>();
     Ok(
-        json!({"name":s["name"],"settings":s["settings"],"duration":sec(&s["duration"]),"media":pool,"clips":clips,
+        json!({"name":s["name"],"settings":s["settings"],"duration":sec(&s["duration"]),"digest":digest(&d),"media":pool,"clips":clips,
         "markers":markers,"captions":captions,"captionTracks":tracks.len(),"transitions":transitions}),
     )
 }
@@ -277,6 +325,10 @@ pub enum Action {
         width: u32,
         height: u32,
         fps: f64,
+    },
+    /// Any other FilmCraft editing commands, run in order as one step.
+    Native {
+        commands: Vec<crate::native::Step>,
     },
 }
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
@@ -553,6 +605,7 @@ pub fn commands(a: &Action, s: &Value) -> Result<Vec<Value>> {
                 json!({"width":width,"height":height,"fps":fps}),
             )
         }
+        Native { commands } => return crate::native::prepare(commands),
     };
     result.push(c);
     Ok(result)
@@ -683,6 +736,8 @@ pub fn verify(a: &Action, before: &Value, after: &Value) -> Result<()> {
                 })
         }
         Action::Trim { clip, .. } => locate_clip(after, *clip) != locate_clip(before, *clip),
+        // Each command reported success, and the session checks that the project changed.
+        Action::Native { .. } => true,
         Action::Title { at, duration, .. } => clips.iter().any(|c| {
             close(&c["start"], *at)
                 && close(&c["end"], at + duration)

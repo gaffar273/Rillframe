@@ -2,12 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
+using Avalonia.VisualTree;
 using J = System.Collections.Generic.Dictionary<string, object>;
 using Path = System.IO.Path;
 
@@ -19,7 +23,7 @@ partial class Desk
     double pixelsPerSecond = 1;
     Line cursor;
     Polygon cap;
-    Dictionary<string, BitmapSource> waves = new Dictionary<string, BitmapSource>();
+    Dictionary<string, Bitmap> waves = new Dictionary<string, Bitmap>();
     void Zoom(double ratio)
     {
         double old = zoom;
@@ -27,9 +31,9 @@ partial class Desk
         if (old == zoom)
             return;
         Draw();
-        scroll.ScrollToHorizontalOffset(Math.Max(0, Gutter + pos * pixelsPerSecond - scroll.ViewportWidth * .4));
+        scroll.Offset = new Vector(Math.Max(0, Gutter + pos * pixelsPerSecond - scroll.Viewport.Width * .4), scroll.Offset.Y);
     }
-    void Put(UIElement e, double x, double y)
+    void Put(Control e, double x, double y)
     {
         Canvas.SetLeft(e, x);
         Canvas.SetTop(e, y);
@@ -46,7 +50,7 @@ partial class Desk
         var captions = Rows(timeline, "captions").ToList();
         double duration =
             Math.Max(1, Math.Max(Dur, Rows(timeline, "markers").Select(c => Data.Num(c, "at")).DefaultIfEmpty().Max()));
-        double viewport = Math.Max(320, Double.IsNaN(scroll.ViewportWidth) ? scroll.ActualWidth : scroll.ViewportWidth);
+        double viewport = Math.Max(320, scroll.Viewport.Width > 0 ? scroll.Viewport.Width : scroll.Bounds.Width);
         double width = Math.Min(2000000, Math.Max(320, (viewport - Gutter - 6) * zoom));
         pixelsPerSecond = width / duration;
         lanes.Width = Gutter + width + 4;
@@ -62,9 +66,9 @@ partial class Desk
                                                          : 2)
                      .ThenBy(t => int.Parse(t.Substring(1)))
                      .ToList();
-        lanes.Height = Math.Max(scroll.ActualHeight - 17, Ruler + tracks.Count * RowHeight + 12);
-        double low = Math.Max(0, scroll.HorizontalOffset - Gutter - viewport * .8),
-               high = scroll.HorizontalOffset + viewport * 1.8;
+        lanes.Height = Math.Max(scroll.Bounds.Height - 17, Ruler + tracks.Count * RowHeight + 12);
+        double low = Math.Max(0, scroll.Offset.X - Gutter - viewport * .8),
+               high = scroll.Offset.X + viewport * 1.8;
         double desired = 90 / pixelsPerSecond;
         double step = Math.Pow(10, Math.Floor(Math.Log10(desired)));
         foreach (double mult in new[] { 1.0, 2, 5, 10 })
@@ -77,17 +81,18 @@ partial class Desk
              t <= duration + .00001 && t * pixelsPerSecond <= high; t += step)
         {
             double x = Gutter + t * pixelsPerSecond;
-            Put(new Line { X2 = 0, Y2 = lanes.Height - 19, Stroke = BrushOf("#303638"), IsHitTestVisible = false }, x,
-                20);
-            var label = Label(duration >= 90 ? Clock(t) : t.ToString("0.##") + "s", 10, Muted);
-            label.FontFamily = new FontFamily("Consolas");
+            Put(new Line { StartPoint = new Point(0, 0), EndPoint = new Point(0, lanes.Height - 19),
+                           Stroke = BrushOf("#303638"), StrokeThickness = 1, IsHitTestVisible = false }, x, 20);
+            var label = Label(duration >= 90 ? Clock(t) : Invariant(t, "0.##") + "s", 10, Muted);
+            label.FontFamily = Mono;
+            label.IsHitTestVisible = false;
             Put(label, x + 3, 4);
         }
         for (int i = 0; i < tracks.Count; i++)
         {
             string lane = tracks[i];
             double y = Ruler + i * RowHeight;
-            Put(new Border { Width = lanes.Width, Height = 1, Background = BrushOf("#30383A") }, 0, y);
+            Put(new Border { Width = lanes.Width, Height = 1, Background = BrushOf("#30383A"), IsHitTestVisible = false }, 0, y);
             var trackName = Label(lane + "   " +
                                       (lane.StartsWith("V")   ? "Video"
                                        : lane.StartsWith("A") ? "Audio"
@@ -112,13 +117,13 @@ partial class Desk
                                  BorderThickness = new Thickness(sel ? 1.5 : 0),
                                  BorderBrush = Accent,
                                  Background = BrushOf(video ? (sel ? "#426B62" : "#33564F") : "#384453"),
-                                 Tag = c,
-                                 ToolTip = Data.Str(c, "name") + "  ·  " + Timecode(start) + " – " + Timecode(end) };
+                                 Tag = c };
+            Tip(b, Data.Str(c, "name") + "  ·  " + Timecode(start) + " – " + Timecode(end));
             var content = new Grid { ClipToBounds = true };
             b.Child = content;
             string name = Data.Str(c, "name");
             J m;
-            BitmapSource image = null;
+            Bitmap image = null;
             if (video && pool.TryGetValue(Data.Str(c, "item"), out m))
                 image = Thumb(m);
             if (!video && sample)
@@ -141,7 +146,7 @@ partial class Desk
                 string path = Path.Combine(assets, Path.GetFileNameWithoutExtension(name) + ".strip.jpg");
                 if (File.Exists(path))
                 {
-                    BitmapSource stripImage;
+                    Bitmap stripImage;
                     if (!waves.TryGetValue(path, out stripImage))
                     {
                         stripImage = Bitmap(path);
@@ -183,12 +188,13 @@ partial class Desk
         {
             var x = Gutter + Data.Num(m, "at") * pixelsPerSecond;
             var tag = Label("◆", 12, BrushOf("#E1BB72"));
-            tag.ToolTip = Data.Str(m, "text");
+            Tip(tag, Data.Str(m, "text"));
             Put(tag, x - 5, 13);
         }
-        cursor = new Line { Y2 = lanes.Height - 15, Stroke = Accent, StrokeThickness = 1.3, IsHitTestVisible = false };
-        cap = new Polygon { Points = new PointCollection { new Point(0, 0), new Point(10, 0), new Point(10, 6),
-                                                           new Point(5, 12), new Point(0, 6) },
+        cursor = new Line { StartPoint = new Point(0, 0), EndPoint = new Point(0, lanes.Height - 15), Stroke = Accent,
+                            StrokeThickness = 1.3, IsHitTestVisible = false };
+        cap = new Polygon { Points = new List<Point> { new Point(0, 0), new Point(10, 0), new Point(10, 6),
+                                                       new Point(5, 12), new Point(0, 6) },
                             Fill = Accent, IsHitTestVisible = false };
         Put(cursor, 0, 12);
         Put(cap, 0, 1);
@@ -202,14 +208,14 @@ partial class Desk
         Canvas.SetLeft(cursor, x);
         Canvas.SetLeft(cap, x - 5);
     }
-    void TimelineDown(object sender, MouseButtonEventArgs ev)
+    void TimelineDown(object sender, PointerPressedEventArgs ev)
     {
-        if (busy)
+        if (busy || !ev.GetCurrentPoint(lanes).Properties.IsLeftButtonPressed)
             return;
         var p = ev.GetPosition(lanes);
         if (p.X < Gutter)
             return;
-        var node = ev.OriginalSource as DependencyObject;
+        var node = ev.Source as Visual;
         while (node != null && node != lanes)
         {
             var b = node as Border;
@@ -220,7 +226,7 @@ partial class Desk
                 BuildInspector();
                 break;
             }
-            node = VisualTreeHelper.GetParent(node);
+            node = node.GetVisualParent();
         }
         Seek((p.X - Gutter) / pixelsPerSecond);
         Draw();
@@ -231,31 +237,44 @@ partial class Desk
         if (scope == null)
             return;
         scope.Children.Clear();
-        var src = frame.Source as BitmapSource;
-        if (src == null)
+        var src = frame.Source as Bitmap;
+        if (src == null || src.PixelSize.Width <= 0 || src.PixelSize.Height <= 0)
             return;
-        var tiny = new TransformedBitmap(
-            src, new ScaleTransform(Math.Min(1, 180.0 / src.PixelWidth), Math.Min(1, 110.0 / src.PixelHeight)));
-        var img = new FormatConvertedBitmap(tiny, PixelFormats.Bgra32, null, 0);
-        int stride = img.PixelWidth * 4;
-        var buf = new byte[stride * img.PixelHeight];
-        img.CopyPixels(buf, stride, 0);
+        byte[] buf;
+        bool rgba;
+        var size = new PixelSize(Math.Max(1, Math.Min(src.PixelSize.Width, 180)),
+                                 Math.Max(1, Math.Min(src.PixelSize.Height, 110)));
+        using (var tiny = src.CreateScaledBitmap(size, BitmapInterpolationMode.LowQuality))
+        {
+            int stride = size.Width * 4;
+            buf = new byte[stride * size.Height];
+            var pin = GCHandle.Alloc(buf, GCHandleType.Pinned);
+            try
+            {
+                tiny.CopyPixels(new PixelRect(size), pin.AddrOfPinnedObject(), buf.Length, stride);
+            }
+            finally
+            {
+                pin.Free();
+            }
+            rgba = tiny.Format == PixelFormat.Rgba8888;
+        }
         var counts = new int[3, 64];
         for (int i = 0; i < buf.Length; i += 4)
             for (int k = 0; k < 3; k++)
-                counts[k, buf[i + k] / 4]++;
+                counts[k, buf[i + (rgba ? 2 - k : k)] / 4]++;
         var colors = new[] { "#789EF8", "#75D8A7", "#EC927D" };
-        double width = Math.Max(160, scope.ActualWidth);
+        double width = Math.Max(160, scope.Bounds.Width);
         int commonMax = 1;
         foreach (int count in counts)
             commonMax = Math.Max(commonMax, count);
         for (int k = 0; k < 3; k++)
         {
-            var line = new Polyline { Stroke = BrushOf(colors[k]), StrokeThickness = 1.4 };
+            var points = new List<Point>();
             int maximum = commonMax;
             for (int b = 0; b < 64; b++)
-                line.Points.Add(new Point(width * b / 63, 43 - 39 * Math.Sqrt((double)counts[k, b] / maximum)));
-            scope.Children.Add(line);
+                points.Add(new Point(width * b / 63, 43 - 39 * Math.Sqrt((double)counts[k, b] / maximum)));
+            scope.Children.Add(new Polyline { Stroke = BrushOf(colors[k]), StrokeThickness = 1.4, Points = points });
         }
     }
 }

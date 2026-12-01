@@ -17,6 +17,14 @@ fn provider(
     replies: Vec<Value>,
     pause: Option<std::path::PathBuf>,
 ) -> (Config, thread::JoinHandle<()>) {
+    serve(replies, pause, None)
+}
+type Log = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+fn serve(
+    replies: Vec<Value>,
+    pause: Option<std::path::PathBuf>,
+    log: Option<Log>,
+) -> (Config, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -39,6 +47,9 @@ fn provider(
             let req: Value = serde_json::from_slice(&buf).unwrap();
             assert_eq!(req["model"], "fixture");
             assert!(req["messages"].is_array());
+            if let Some(log) = &log {
+                log.lock().unwrap().push(req.clone());
+            }
             if i == 1 {
                 if let Some(p) = &pause {
                     fs::write(p, "pause").unwrap();
@@ -241,5 +252,412 @@ fn rejects_unlisted_commands_and_paths() {
         json!({"op":"marker","at":0,"text":"x","path":"overwrite.mp4"}),
     ] {
         assert!(serde_json::from_value::<Action>(v).is_err());
+    }
+}
+
+/// A three-second 320×180 clip rendered by FilmCraft itself.
+fn footage(dir: &Path) -> std::path::PathBuf {
+    let src = dir.join("beach walk.mp4");
+    let mut generator = Session::new(&dir.join("generator"), "Fixture", None).unwrap();
+    let settings = editor::command(
+        "sequence.settings",
+        json!({"width":320,"height":180,"fps":24}),
+    );
+    let title = editor::command(
+        "graphics.newText",
+        json!({"text":"Source","time":0,"seconds":3,"size":36}),
+    );
+    generator
+        .edit(&[settings, title], "Test fixture", None, None)
+        .unwrap();
+    editor::cli(
+        Some(&generator.current()),
+        None,
+        &["export", src.to_str().unwrap(), "--format", "h264"],
+        None,
+    )
+    .unwrap();
+    src
+}
+#[test]
+#[ignore = "requires a FilmCraft installation"]
+fn native_commands_are_checked_against_the_catalog() {
+    use cutline_engine::native::{self, Step};
+    let step = |v: Value| serde_json::from_value::<Step>(v).unwrap();
+    let ready = native::prepare(&[
+        step(json!({"id":"timeline.razor","params":{"time":"1.5s","track":"V1"}})),
+        step(json!({"id":"clip.sceneEditDetection","params":{"sensitivity":40}})),
+    ])
+    .unwrap();
+    assert_eq!(ready[0]["params"]["time"], 381024000000i64);
+    assert_eq!(ready[1]["params"]["wait"], true);
+    for bad in [
+        json!({"id":"file.exportMedia","params":{}}),
+        json!({"id":"file.open","params":{}}),
+        json!({"id":"edit.undo","params":{}}),
+        json!({"id":"timeline.teleport","params":{}}),
+        json!({"id":"lumetri.setInputLut","params":{"clip":1,"path":"/tmp/look.cube"}}),
+        json!({"id":"graphics.newText","params":{"text":"C:\\Users\\me\\secret.txt"}}),
+    ] {
+        assert!(native::prepare(&[step(bad.clone())]).is_err(), "{bad}");
+    }
+    let unknown = native::prepare(&[step(json!({"id":"timeline.slipp"}))]).unwrap_err();
+    assert!(format!("{unknown:#}").contains("timeline.slip"));
+    let found = native::search("slip the shot a few frames", 5).unwrap();
+    assert_eq!(found[0]["id"], "timeline.slip");
+    let ids = |q: &str| -> Vec<String> {
+        native::search(q, 8)
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(ids("detect the scene changes").contains(&"clip.sceneEditDetection".to_owned()));
+    assert!(ids("transcribe the dialogue").iter().any(|i| i.contains("ranscri")));
+    assert!(ids("export the film").iter().all(|i| !i.to_lowercase().contains("export")));
+}
+#[test]
+#[ignore = "requires a FilmCraft installation"]
+fn agent_researches_sees_frames_and_runs_native_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = footage(tmp.path());
+    let dir = tmp.path().join("session");
+    let mut s = Session::new(&dir, "Native", None).unwrap();
+    let state = s
+        .edit(
+            &[
+                editor::command("file.import", json!({"paths":[src]})),
+                editor::command(
+                    "sequence.settings",
+                    json!({"width":320,"height":180,"fps":24}),
+                ),
+            ],
+            "Import",
+            None,
+            None,
+        )
+        .unwrap();
+    let item = state["media"][0]["id"].as_u64().unwrap();
+    let place: Action = serde_json::from_value(
+        json!({"op":"place","item":item,"at":0,"source":0.5,"duration":2,"track":"V1"}),
+    )
+    .unwrap();
+    let placed = s
+        .edit(
+            &editor::commands(&place, &state).unwrap(),
+            "Place",
+            None,
+            Some(&state),
+        )
+        .unwrap();
+    let clip = placed["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["track"] == "V1")
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    s.begin("Slip the beach walk shot six frames later, then cut it at one second.")
+        .unwrap();
+    let log: Log = Default::default();
+    let (mut cfg, server) = serve(
+        vec![
+            json!({"plan":[{"operation":"native","instruction":"Slip the beach walk clip at 0s six frames later and cut it at 1s"}]}),
+            json!({"kind":"search","query":"slip clip frames"}),
+            json!({"kind":"view","seconds":[0.5]}),
+            json!({"kind":"query","commands":[{"id":"project.items","params":{}}]}),
+            // A command that changes nothing must be reported back, not recorded as done.
+            json!({"op":"native","commands":[{"id":"playhead.set","params":{"seconds":1}}]}),
+            json!({"op":"native","commands":[
+                {"id":"timeline.slip","params":{"clip":clip,"deltaFrames":6}},
+                {"id":"timeline.razor","params":{"time":"1s","track":"V1"}}]}),
+            json!({"verdict":"pass","finding":"The shot is slipped six frames and cut at 1s.","corrections":[]}),
+        ],
+        None,
+        Some(log.clone()),
+    );
+    cfg.vision = true;
+    agent::run(&mut s, cfg).unwrap();
+    server.join().unwrap();
+    let asked = log.lock().unwrap();
+    let text = |i: usize| asked[i]["messages"][1]["content"].to_string();
+    let pictures = |i: usize| {
+        asked[i]["messages"][1]["content"]
+            .as_array()
+            .map_or(0, |parts| {
+                parts.iter().filter(|p| p["type"] == "image_url").count()
+            })
+    };
+    assert!(asked[0]["response_format"]["json_schema"]["schema"].is_object());
+    assert!(text(0).contains("possibleCommands") && text(0).contains("timeline.slip"));
+    assert_eq!(pictures(0), 1, "the plan sees the cut");
+    assert_eq!(pictures(1), 0);
+    assert!(text(2).contains("deltaFrames"), "search results reach the model");
+    assert_eq!(pictures(3), 1, "the requested frame is attached");
+    assert!(text(4).contains("beach walk.mp4"), "query results reach the model");
+    assert!(text(5).contains("no observable change"));
+    assert_eq!(pictures(6), 2, "the review sees both halves of the cut");
+    assert!(s.d.task.is_none());
+    let done = &s.d.archive[0]["task"];
+    assert_eq!(done["steps"].as_array().unwrap().len(), 1);
+    assert!(done["steps"][0]["result"]
+        .as_str()
+        .unwrap()
+        .contains("timeline.slip"));
+    let after = editor::inspect(&s.current()).unwrap();
+    let mut shots: Vec<&Value> = after["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["track"] == "V1")
+        .collect();
+    shots.sort_by(|a, b| a["start"].as_f64().partial_cmp(&b["start"].as_f64()).unwrap());
+    assert_eq!(shots.len(), 2);
+    assert!((shots[0]["sourceIn"].as_f64().unwrap() - 0.75).abs() < 0.05);
+    assert!((shots[0]["end"].as_f64().unwrap() - 1.0).abs() < 0.05);
+    assert!((after["duration"].as_f64().unwrap() - 2.0).abs() < 0.05);
+}
+
+#[test]
+fn falls_back_when_a_service_refuses_schemas_and_reads_wrapped_json() {
+    use cutline_engine::model::Model;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut seen = vec![];
+        for i in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(&stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(s) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = s.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut buf = vec![0; len];
+            r.read_exact(&mut buf).unwrap();
+            let req: Value = serde_json::from_slice(&buf).unwrap();
+            seen.push(req.get("response_format").is_some());
+            let (status, body) = if i == 0 {
+                ("400 Bad Request", json!({"error":"response_format is not supported"}))
+            } else {
+                (
+                    "200 OK",
+                    json!({"choices":[{"message":{"content":"Here is the plan:\n```json\n{\"plan\":[]}\n```\nDone."}}]}),
+                )
+            };
+            let body = body.to_string();
+            write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
+        }
+        seen
+    });
+    let model = Model::connect(
+        Config {
+            mode: "api".into(),
+            base: format!("http://{addr}/v1"),
+            model: "fixture".into(),
+            ..Default::default()
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let reply = model.ask("Plan", &json!({}), json!({"type":"object"}), &[]).unwrap();
+        assert_eq!(reply, json!({"plan":[]}));
+    }
+    assert_eq!(server.join().unwrap(), [true, false, false]);
+}
+
+#[cfg(unix)]
+#[test]
+fn signed_in_assistants_answer_through_their_command_line() {
+    use cutline_engine::model::Model;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let ask = |provider: &str, script: &str| {
+        let exe = tmp.path().join(provider);
+        // Written by a child process: a write handle held here could be inherited by
+        // another test's child and make the script "busy" when it is started.
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$0\"", exe.to_str().unwrap()])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        Model::connect(
+            Config {
+                mode: "cli".into(),
+                provider: provider.into(),
+                command: exe.to_str().unwrap().into(),
+                model: "fast".into(),
+                ..Default::default()
+            },
+            tmp.path(),
+        )
+        .unwrap()
+        .ask("RULES", &json!({"brief":"cut"}), json!({}), &[])
+    };
+    // Each stand-in echoes what it was given, so the test sees the real invocation.
+    let claude = ask(
+        "claude",
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --system-prompt-file ] && rules=$(cat \"$2\"); [ \"$1\" = --model ] && model=$2; shift; done\nprintf 'Here you go: {\"rules\":\"%s\",\"model\":\"%s\",\"input\":%s}' \"$rules\" \"$model\" \"$(head -n 1)\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        claude,
+        json!({"rules":"RULES","model":"fast","input":{"brief":"cut"}})
+    );
+    let codex = ask(
+        "codex",
+        "#!/bin/sh\n[ \"$1\" = exec ] || exit 9\nread first\nprintf '{\"first\":\"%s\"}' \"$first\"\n",
+    )
+    .unwrap();
+    assert_eq!(codex, json!({"first":"RULES"}));
+    let signed_out = ask("gemini", "#!/bin/sh\necho 'Not logged in' >&2\nexit 1\n").unwrap_err();
+    assert!(format!("{signed_out:#}").contains("signed in"));
+    assert!(Model::connect(
+        Config {
+            mode: "cli".into(),
+            provider: "sh".into(),
+            ..Default::default()
+        },
+        tmp.path()
+    )
+    .is_err());
+}
+
+/// Drives the bridge script that runs inside DaVinci Resolve against a stand-in for
+/// Resolve's scripting objects. It proves the protocol, the recut logic and the agent loop;
+/// only a run inside Resolve itself can prove the calls match the real program.
+#[test]
+#[ignore = "requires python3"]
+fn resolve_bridge_and_agent_edit_a_timeline() {
+    use cutline_engine::resolve::{self, Op};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for exclusive in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("transfer");
+        fs::create_dir_all(&folder).unwrap();
+        std::env::set_var("CUTLINE_RESOLVE_DIR", &folder);
+        assert!(!resolve::alive());
+        assert!(format!("{:#}", resolve::inspect().unwrap_err()).contains("Rillframe Bridge"));
+        let mut python = std::process::Command::new("python3");
+        python
+            .arg(root.join("tests/fake_resolve.py"))
+            .arg(root.join("resolve/Rillframe Bridge.py"))
+            .arg(&folder)
+            .stdout(std::process::Stdio::null());
+        if exclusive {
+            python.env("FAKE_END_EXCLUSIVE", "1");
+        }
+        let mut bridge = python.spawn().unwrap();
+        for _ in 0..200 {
+            if resolve::alive() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(resolve::inspect().unwrap()["timeline"].is_null());
+        resolve::call(&[json!({"op":"import_media","paths":["/footage/beach.mp4"]})]).unwrap();
+        // The agent's own vocabulary has no way to name a file.
+        for bad in [
+            json!([{"op":"import_media","paths":["/x.mp4"]}]),
+            json!([{"op":"import_timeline","path":"/x.xml"}]),
+            json!([{"op":"marker","at":0,"text":"x","path":"/x"}]),
+        ] {
+            assert!(serde_json::from_value::<Vec<Op>>(bad).is_err());
+        }
+        let session = tmp.path().join("session");
+        fs::create_dir_all(&session).unwrap();
+        let log: Log = Default::default();
+        let (cfg, server) = serve(
+            vec![
+                json!({"plan":["Create a timeline named Cut and place 4 seconds of beach.mp4 from 1s at 0s","Cut every clip at 2s"]}),
+                json!({"ops":[{"op":"new_timeline","name":"Cut"},{"op":"place","media":"beach.mp4","at":0,"source":1,"duration":4}]}),
+                json!({"ops":[{"op":"split","at":2,"clip":"nope"}]}),
+                json!({"ops":[{"op":"split","at":2}]}),
+                json!({"verdict":"revise","finding":"The start marker is missing.","corrections":["Add a marker named Start at 0s"]}),
+                json!({"ops":[{"op":"marker","at":0,"text":"Start","color":"green"}]}),
+                json!({"verdict":"pass","finding":"Four seconds, cut at two, marked.","corrections":[]}),
+            ],
+            None,
+            Some(log.clone()),
+        );
+        let summary = resolve::run(&session, cfg, "Four seconds of the beach, cut in the middle, with a start marker.").unwrap();
+        server.join().unwrap();
+        assert_eq!(summary["result"], "Completed");
+        assert_eq!(summary["steps"].as_array().unwrap().len(), 3);
+        assert_eq!(fs::read_dir(session.join("resolve-runs")).unwrap().count(), 1);
+        let asked = log.lock().unwrap();
+        assert!(asked[3]["messages"][1]["content"].as_str().unwrap().contains("Unknown clip nope"));
+        drop(asked);
+        let view = resolve::inspect().unwrap();
+        let lane = |view: &Value, track: &str| -> Vec<(String, f64, f64, f64)> {
+            let mut rows: Vec<_> = view["clips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["track"] == track)
+                .map(|c| {
+                    (
+                        c["id"].as_str().unwrap().to_owned(),
+                        c["start"].as_f64().unwrap(),
+                        c["end"].as_f64().unwrap(),
+                        c["sourceIn"].as_f64().unwrap(),
+                    )
+                })
+                .collect();
+            rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+            rows
+        };
+        let picture = lane(&view, "V1");
+        assert_eq!(
+            picture.iter().map(|c| (c.1, c.2, c.3)).collect::<Vec<_>>(),
+            [(0., 2., 1.), (2., 4., 3.)],
+            "exclusive={exclusive}"
+        );
+        assert_eq!(lane(&view, "A1").len(), 2);
+        assert_eq!(view["markers"][0]["text"], "Start");
+        assert_eq!(view["duration"], 4.0);
+        // Recut operations, sent the way the interface would.
+        let ops = |v: Value| resolve::apply(serde_json::from_value(v).unwrap());
+        let after = ops(json!([
+            {"op":"trim","clip":picture[0].0,"edge":"in","seconds":0.5},
+            {"op":"move","clip":picture[1].0,"at":6,"track":"V2"},
+        ]))
+        .unwrap();
+        let first = lane(&after["timeline"], "V1");
+        assert_eq!((first[0].1, first[0].2, first[0].3), (0.5, 2., 1.5));
+        let moved = lane(&after["timeline"], "V2");
+        assert_eq!((moved[0].1, moved[0].2, moved[0].3), (6., 8., 3.));
+        assert_eq!(after["timeline"]["tracks"]["video"], 2);
+        let graded = ops(json!([
+            {"op":"cdl","clip":moved[0].0,"slope":[1.1,1.0,0.9],"saturation":1.2},
+            {"op":"property","clip":moved[0].0,"name":"ZoomX","value":1.25},
+        ]))
+        .unwrap();
+        assert_eq!(graded["results"][0]["Slope"], "1.1000 1.0000 0.9000");
+        assert_eq!(graded["results"][1]["ZoomX"], 1.25);
+        let removed = ops(json!([{"op":"remove","clip":first[0].0}])).unwrap();
+        assert!(lane(&removed["timeline"], "V1").is_empty());
+        for (bad, why) in [
+            (json!([{"op":"marker","at":0,"text":"Again"}]), "already"),
+            (json!([{"op":"place","media":"beach.mp4","at":6,"duration":1,"track":"V2","audio":false}]), "refused"),
+            (json!([{"op":"place","media":"beach.mp4","at":20,"source":9,"duration":5}]), "outside"),
+            (json!([{"op":"property","clip":moved[0].0,"name":"Secret","value":1}]), "properties"),
+        ] {
+            let error = format!("{:#}", ops(bad).unwrap_err());
+            assert!(error.contains(why), "{error}");
+        }
+        fs::remove_file(folder.join("bridge.json")).unwrap();
+        assert!(bridge.wait().unwrap().success());
     }
 }

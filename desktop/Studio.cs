@@ -1,23 +1,20 @@
 ﻿using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
-using System.Windows.Input;
-using System.Windows.Markup;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
-using System.Windows.Threading;
-using Microsoft.Win32;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using J = System.Collections.Generic.Dictionary<string, object>;
 using Path = System.IO.Path;
 
@@ -28,12 +25,13 @@ partial class Desk
     readonly Window w;
     readonly string home =
         Environment.GetEnvironmentVariable("CUTLINE_HOME") ??
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Cutline");
-    readonly string assets = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Sample");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+                                               Environment.SpecialFolderOption.Create), "Cutline");
+    readonly string assets = Path.Combine(AppContext.BaseDirectory, "Sample");
     string session = "", mode = "Assistant", lastCheckout = "", notice = "", draft = "";
     J state = new J(), timeline = new J(), config = new J(), found = new J(), library = new J();
     readonly List<string> activity = new List<string>();
-    readonly Dictionary<string, BitmapSource> thumbs = new Dictionary<string, BitmapSource>();
+    readonly Dictionary<string, Bitmap> thumbs = new Dictionary<string, Bitmap>();
     readonly Dictionary<string, Button> nav = new Dictionary<string, Button>();
     bool busy = false, agent = false, playing = false, closing = false, sample = false;
     J live;
@@ -45,22 +43,26 @@ partial class Desk
     readonly ListBox bin;
     readonly StackPanel inspector;
     readonly Image frame;
-    readonly MediaElement player;
+    readonly Image playerView;
+    readonly Playback player;
     readonly ScrollViewer scroll;
-    static readonly Brush Accent = BrushOf("#A2E6C8"), Muted = BrushOf("#94A3A7"), Panel = BrushOf("#252B30"),
+    static readonly IBrush Accent = BrushOf("#A2E6C8"), Muted = BrushOf("#94A3A7"), Panel = BrushOf("#252B30"),
                           Ink = BrushOf("#E7EDEE");
-    static Brush BrushOf(string color)
+    static readonly FontFamily Mono = new FontFamily("Consolas, DejaVu Sans Mono, Liberation Mono, monospace");
+    static IBrush BrushOf(string color)
     {
-        var b = (SolidColorBrush) new BrushConverter().ConvertFromString(color);
-        b.Freeze();
-        return b;
+        return new SolidColorBrush(Color.Parse(color)).ToImmutable();
     }
     T Ui<T>(string name)
-        where T : FrameworkElement
+        where T : Control
     {
-        return (T)w.FindName(name);
+        return w.FindControl<T>(name);
     }
-    static TextBlock Label(string title, double size = 12, Brush color = null)
+    static void Tip(Control c, object tip)
+    {
+        ToolTip.SetTip(c, tip);
+    }
+    static TextBlock Label(string title, double size = 12, IBrush color = null)
     {
         return new TextBlock { Text = title, FontSize = size, Foreground = color ?? Ink,
                                VerticalAlignment = VerticalAlignment.Center,
@@ -68,7 +70,8 @@ partial class Desk
     }
     Button ButtonOf(string name, Action go, bool accent = false)
     {
-        var b = new Button { Content = name, HorizontalContentAlignment = HorizontalAlignment.Left };
+        var b = new Button { Content = name, HorizontalContentAlignment = HorizontalAlignment.Left,
+                             HorizontalAlignment = HorizontalAlignment.Stretch };
         if (accent)
         {
             b.Background = Accent;
@@ -86,6 +89,10 @@ partial class Desk
         {
             go();
         };
+    }
+    static string Text(TextBox b)
+    {
+        return b.Text ?? "";
     }
     static IEnumerable<J> Rows(J d, string k)
     {
@@ -127,6 +134,10 @@ partial class Desk
     {
         return TimeSpan.FromSeconds(Math.Max(0, t)).ToString(t >= 3600 ? @"hh\:mm\:ss" : @"mm\:ss");
     }
+    static string Invariant(double v, string format)
+    {
+        return v.ToString(format, CultureInfo.InvariantCulture);
+    }
     public Desk(Window window)
     {
         w = window;
@@ -134,16 +145,22 @@ partial class Desk
         bin = Ui<ListBox>("Bin");
         inspector = Ui<StackPanel>("Inspector");
         frame = Ui<Image>("Frame");
-        player = Ui<MediaElement>("Player");
+        playerView = Ui<Image>("Player");
+        player = new Playback(playerView);
         scroll = Ui<ScrollViewer>("TimelineScroll");
-        w.Width = Math.Min(1440, SystemParameters.WorkArea.Width);
-        w.Height = Math.Min(900, SystemParameters.WorkArea.Height);
-        DarkTitleBar(w);
+        w.Icon = AppIcon();
+        var screen = w.Screens.Primary;
+        if (screen != null)
+        {
+            w.Width = Math.Min(1440, screen.WorkingArea.Width / screen.Scaling);
+            w.Height = Math.Min(900, screen.WorkingArea.Height / screen.Scaling);
+        }
         foreach (string m in new[] { "Assistant", "Edit", "Color", "Effects", "Audio" })
         {
             string key = m;
             var b = ButtonOf(m == "Assistant" ? "Agent" : m, delegate { Switch(key); });
             b.Padding = new Thickness(3, 6, 3, 6);
+            b.HorizontalContentAlignment = HorizontalAlignment.Center;
             Ui<UniformGrid>("Modes").Children.Add(b);
             nav[m] = b;
         }
@@ -161,8 +178,8 @@ partial class Desk
         Click("Resolve", () => Export("resolve", null));
         Click("SampleButton", delegate { Create(true, null); });
         Click("Split", delegate { Edit(Data.Obj("op", "split", "at", pos), "Split at " + Timecode(pos)); });
-        Click("Marker", delegate {
-            var s = Ask("Add marker", "Marker name", "Marker");
+        Click("Marker", async delegate {
+            var s = await Ask("Add marker", "Marker name", "Marker");
             if (!String.IsNullOrWhiteSpace(s))
                 Edit(Data.Obj("op", "marker", "at", pos, "text", s), "Marker · " + s);
         });
@@ -173,7 +190,7 @@ partial class Desk
         });
         Click("Fit", delegate {
             zoom = 1;
-            scroll.ScrollToLeftEnd();
+            scroll.Offset = new Vector(0, scroll.Offset.Y);
             Draw();
         });
         Click("ZoomIn", delegate { Zoom(2); });
@@ -185,7 +202,7 @@ partial class Desk
         {
             FillBin();
         };
-        bin.MouseDoubleClick += delegate
+        bin.DoubleTapped += delegate
         {
             Append();
         };
@@ -195,10 +212,10 @@ partial class Desk
         };
         scroll.ScrollChanged += delegate(object o, ScrollChangedEventArgs e)
         {
-            if (e.HorizontalChange != 0 || e.ViewportWidthChange != 0 || e.ViewportHeightChange != 0)
+            if (e.OffsetDelta.X != 0 || e.ViewportDelta.X != 0 || e.ViewportDelta.Y != 0)
                 Draw();
         };
-        lanes.MouseLeftButtonDown += TimelineDown;
+        lanes.PointerPressed += TimelineDown;
         delayed.Interval = TimeSpan.FromMilliseconds(160);
         delayed.Tick += delegate
         {
@@ -210,11 +227,11 @@ partial class Desk
         {
             if (playing)
             {
-                pos = Math.Min(Dur, chunkStart + player.Position.TotalSeconds);
+                pos = Math.Min(Dur, chunkStart + player.Seconds);
                 PositionText();
             }
         };
-        player.MediaEnded += delegate
+        player.Ended += delegate
         {
             if (playing)
             {
@@ -225,33 +242,33 @@ partial class Desk
                     StopPlayback();
             }
         };
-        player.MediaFailed += delegate(object o, ExceptionRoutedEventArgs e)
+        player.Failed += delegate(string message)
         {
             StopPlayback();
-            Say("Playback unavailable: " + e.ErrorException.Message);
+            Say("Playback unavailable: " + message);
         };
-        w.PreviewKeyDown += delegate(object o, KeyEventArgs e)
+        w.AddHandler(InputElement.KeyDownEvent, delegate(object o, KeyEventArgs e)
         {
-            if (Ui<Grid>("Workspace").Visibility != Visibility.Visible)
+            if (!Ui<Grid>("Workspace").IsVisible)
                 return;
-            if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.Control)
+            var focused = w.FocusManager == null ? null : w.FocusManager.GetFocusedElement();
+            if (e.Key == Key.S && e.KeyModifiers == KeyModifiers.Control)
             {
                 e.Handled = true;
                 SaveProject();
             }
-            else if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control)
+            else if (e.Key == Key.Enter && e.KeyModifiers == KeyModifiers.Control)
             {
                 e.Handled = true;
                 RunAgent();
             }
-            else if (e.Key == Key.Space && !(Keyboard.FocusedElement is TextBox) &&
-                     !(Keyboard.FocusedElement is PasswordBox))
+            else if (e.Key == Key.Space && !(focused is TextBox))
             {
                 e.Handled = true;
                 Play();
             }
-        };
-        w.Closing += delegate(object o, System.ComponentModel.CancelEventArgs e)
+        }, RoutingStrategies.Tunnel);
+        w.Closing += delegate(object o, WindowClosingEventArgs e)
         {
             if (busy)
             {
@@ -264,21 +281,86 @@ partial class Desk
             closing = true;
             StopPlayback();
         };
-        w.Loaded += async delegate
+        w.Closed += delegate
+        {
+            player.Dispose();
+        };
+        w.Opened += async delegate
         {
             await Boot();
         };
+        Snapshots();
     }
-    static void DarkTitleBar(Window window)
+    // Development aid for checking the interface without a screenshot tool: with
+    // RILLFRAME_SNAPSHOT=<folder>, creating <folder>/request saves each open window as a PNG.
+    void Snapshots()
     {
-        window.SourceInitialized += delegate
+        var folder = Environment.GetEnvironmentVariable("RILLFRAME_SNAPSHOT");
+        if (String.IsNullOrEmpty(folder))
+            return;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        timer.Tick += delegate
         {
-            int dark = 1;
-            DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(window).Handle, 20, ref dark, 4);
+            var life = Application.Current.ApplicationLifetime as
+                Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+            // <folder>/do holds lines such as "click Import" or "text MediaFilter dunes", naming a
+            // control or a button's caption, for driving the interface without a pointer.
+            var commands = Path.Combine(folder, "do");
+            if (File.Exists(commands))
+            {
+                var lines = File.ReadAllLines(commands);
+                File.Delete(commands);
+                foreach (var line in lines.Where(l => l.Trim().Length > 0))
+                {
+                    var parts = line.Trim().Split(' ', 3);
+                    var controls = (life == null ? new List<Window> { w } : life.Windows.ToList())
+                                       .SelectMany(x => Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(x))
+                                       .OfType<Control>().ToList();
+                    if (parts[0] == "click" && parts.Length > 1)
+                    {
+                        var name = line.Trim().Substring(6);
+                        var b = controls.OfType<Button>().FirstOrDefault(x => x.Name == name || Convert.ToString(x.Content) == name);
+                        if (b != null)
+                            b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    }
+                    else if (parts[0] == "text" && parts.Length > 2)
+                    {
+                        var box = controls.OfType<TextBox>().FirstOrDefault(x => x.Name == parts[1]);
+                        if (box != null)
+                            box.Text = parts[2];
+                    }
+                }
+            }
+            var request = Path.Combine(folder, "request");
+            if (!File.Exists(request))
+                return;
+            File.Delete(request);
+            int n = 0;
+            foreach (var win in life == null ? new List<Window> { w } : life.Windows.ToList())
+            {
+                var size = new PixelSize(Math.Max(1, (int)win.Bounds.Width), Math.Max(1, (int)win.Bounds.Height));
+                using (var shot = new RenderTargetBitmap(size, new Vector(96, 96)))
+                {
+                    shot.Render(win);
+                    shot.Save(Path.Combine(folder, "window" + (n++) + ".png"));
+                }
+            }
+            File.WriteAllText(Path.Combine(folder, "done"), n.ToString());
         };
+        timer.Start();
     }
-    [DllImport("dwmapi.dll")]
-    static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
+    /// The Rillframe mark, drawn once for the window and taskbar icon.
+    static WindowIcon AppIcon()
+    {
+        var mark = new RenderTargetBitmap(new PixelSize(64, 64), new Vector(96, 96));
+        using (var ctx = mark.CreateDrawingContext())
+        {
+            ctx.DrawGeometry(BrushOf("#A2E6C8"), null,
+                             Geometry.Parse("M14,0 H50 A14,14 0 0 1 64,14 V50 A14,14 0 0 1 50,64 H14 A14,14 0 0 1 0,50 V14 A14,14 0 0 1 14,0 Z"));
+            ctx.DrawGeometry(BrushOf("#142C24"), null, Geometry.Parse("M20,16 H32 L24,48 H12 Z M40,16 H52 L44,48 H32 Z"));
+        }
+        return new WindowIcon(mark);
+    }
     async Task Boot()
     {
         await Work("Opening Rillframe", async delegate {
@@ -290,7 +372,7 @@ partial class Desk
                               "http://127.0.0.1:1234/v1", "model", "", "key", "");
             if (File.Exists(PrefFile))
             {
-                var old = Data.Json().Deserialize<J>(File.ReadAllText(PrefFile));
+                var old = Data.ParseMap(File.ReadAllText(PrefFile)) ?? new J();
                 session = Data.Str(old, "session");
                 recentPaths.AddRange(Data.Rows(old, "recent").Select(Convert.ToString));
                 foreach (var kv in Data.Map(Data.Get(old, "config")))
@@ -298,7 +380,9 @@ partial class Desk
             }
             ShowProjects();
             library = await Engine.Call(Data.Obj("cmd", "catalog"), null);
-            Say("");
+            Say(String.IsNullOrEmpty(Data.Str(found, "filmcraft"))
+                    ? "FilmCraft was not found. Install it or set FILMCRAFT_PATH and FILMCRAFT_CLI_PATH."
+                    : "");
         });
     }
     void Save()
@@ -307,11 +391,8 @@ partial class Desk
         var safe = new J(config);
         safe.Remove("key");
         var tmp = PrefFile + "." + Guid.NewGuid().ToString("N");
-        File.WriteAllText(tmp, Data.Json().Serialize(Data.Obj("session", session, "config", safe, "recent", recentPaths.ToArray())));
-        if (File.Exists(PrefFile))
-            File.Replace(tmp, PrefFile, null);
-        else
-            File.Move(tmp, PrefFile);
+        File.WriteAllText(tmp, Data.Serialize(Data.Obj("session", session, "config", safe, "recent", recentPaths.ToArray())));
+        File.Move(tmp, PrefFile, true);
     }
     Task<J> Call(string cmd, params object[] fields)
     {
@@ -327,7 +408,7 @@ partial class Desk
         notice = s;
         Ui<TextBlock>("LauncherStatus").Text = s;
         Ui<TextBlock>("Status").Text = s;
-        Ui<TextBlock>("Status").ToolTip = s;
+        Tip(Ui<TextBlock>("Status"), String.IsNullOrEmpty(s) ? null : s);
     }
     void Record(string s)
     {
@@ -376,7 +457,7 @@ partial class Desk
                     }
                 }
                 Record(message);
-                MessageBox.Show(w, message, "Rillframe", MessageBoxButton.OK, MessageBoxImage.Information);
+                await Alert(message);
             }
         }
         finally
@@ -391,8 +472,8 @@ partial class Desk
     void Enable()
     {
         Ui<Button>("Native").Content = live == null ? "FilmCraft ↗" : "●  FilmCraft live";
-        Ui<Button>("Native").ToolTip = live == null ? "Open a visible FilmCraft window for live editing"
-                                                    : "Bring the linked FilmCraft window forward";
+        Tip(Ui<Button>("Native"), live == null ? "Open a visible FilmCraft window for live editing"
+                                              : "Bring the linked FilmCraft window forward");
         foreach (var key in new[] { "ProjectMenu", "Deliver", "Settings", "Import", "Append", "Split", "Marker", "Undo",
                                     "Native", "Resolve", "SampleButton", "SaveProjectButton" })
             Ui<Button>(key).IsEnabled = !busy;
@@ -414,12 +495,12 @@ partial class Desk
                 selected = (long)Data.Num(c, "id");
         }
         pos = Math.Max(0, Math.Min(pos, Math.Max(0, Dur - 1 / Fps)));
-        Ui<StackPanel>("Empty").Visibility = Dur <= 0 ? Visibility.Visible : Visibility.Collapsed;
+        Ui<StackPanel>("Empty").IsVisible = Dur <= 0;
         if (Dur <= 0)
             frame.Source = null;
         var settings = Data.Map(Data.Get(timeline, "settings"));
-        Ui<TextBlock>("Format").Text = String.Format("{0} × {1}    /    {2:0.###} fps", Data.Str(settings, "width"),
-                                                     Data.Str(settings, "height"), Fps);
+        Ui<TextBlock>("Format").Text = String.Format(CultureInfo.InvariantCulture, "{0} × {1}    /    {2:0.###} fps",
+                                                     Data.Str(settings, "width"), Data.Str(settings, "height"), Fps);
         Ui<TextBlock>("Duration").Text = Timecode(Dur);
         PositionText();
         FillBin();
@@ -432,7 +513,8 @@ partial class Desk
         string dir = Path.Combine(
             home, "Sessions",
             (demo ? "Sintel"
-                  : new string(name.Where(ch => !Path.GetInvalidFileNameChars().Contains(ch)).Take(48).ToArray())) +
+                  : new string(name.Where(ch => !Path.GetInvalidFileNameChars().Contains(ch) && ch != '\\' && ch != ':')
+                                   .Take(48).ToArray())) +
                 " - " + Guid.NewGuid().ToString("N").Substring(0, 8));
         var q = Data.Obj("cmd", demo ? "sample" : "create", "session", dir, "name", name ?? "Sintel");
         if (existing != null)
@@ -445,7 +527,7 @@ partial class Desk
     async void Create(bool demo, string existing)
     {
         string name = demo               ? "Sintel"
-                      : existing == null ? Ask("New sequence", "Sequence name", "Untitled sequence")
+                      : existing == null ? await Ask("New sequence", "Sequence name", "Untitled sequence")
                                          : Path.GetFileNameWithoutExtension(existing);
         if (String.IsNullOrWhiteSpace(name))
             return;
@@ -454,14 +536,35 @@ partial class Desk
             Say("Sequence ready");
         });
     }
-    string OpenFile(string filter, string initial = null, Window owner = null)
+    static List<FilePickerFileType> Types(params string[] spec)
     {
-        var d = new OpenFileDialog { Filter = filter, FileName = initial ?? "" };
-        return d.ShowDialog(owner ?? w) == true ? d.FileName : null;
+        // spec alternates a label and its ;-separated patterns. Linux pickers match case-sensitively.
+        var types = new List<FilePickerFileType>();
+        for (int i = 0; i + 1 < spec.Length; i += 2)
+        {
+            var patterns = spec[i + 1].Split(';').Where(p => p.Length > 0).ToList();
+            patterns.AddRange(patterns.Select(p => p.ToUpperInvariant()).Where(p => !patterns.Contains(p)).ToList());
+            types.Add(new FilePickerFileType(spec[i]) { Patterns = patterns });
+        }
+        return types;
+    }
+    async Task<string[]> PickFiles(TopLevel owner, string title, bool many, string start, params string[] types)
+    {
+        var options = new FilePickerOpenOptions { Title = title, AllowMultiple = many, FileTypeFilter = Types(types) };
+        if (!String.IsNullOrEmpty(start) && Directory.Exists(start))
+            options.SuggestedStartLocation = await owner.StorageProvider.TryGetFolderFromPathAsync(start);
+        var files = await owner.StorageProvider.OpenFilePickerAsync(options);
+        return files.Select(f => f.TryGetLocalPath()).Where(p => p != null).ToArray();
+    }
+    async Task<string> OpenFile(string label, string patterns, string initial = null, TopLevel owner = null)
+    {
+        string start = String.IsNullOrEmpty(initial) ? null : Path.GetDirectoryName(initial);
+        var files = await PickFiles(owner ?? w, label, false, start, label, patterns, "All files", "*");
+        return files.FirstOrDefault();
     }
     void Sessions()
     {
-        var menu = new ContextMenu();
+        var menu = new MenuFlyout();
         Item(menu, "Project home", ProjectHome);
         Item(menu, "New project…", () => Create(false, null));
         Item(menu, "Open project…", BrowseProject);
@@ -469,7 +572,7 @@ partial class Desk
         Item(menu, "Save project as…", SaveProjectAs);
         menu.Items.Add(new Separator());
         Item(menu, "Read manual FilmCraft edits…", async delegate {
-            string p = OpenFile("FilmCraft project|*.fcproj", lastCheckout);
+            string p = await OpenFile("FilmCraft project", "*.fcproj", lastCheckout);
             if (p != null)
                 await Work("Reading project", async delegate {
                     Apply(await Call("adopt", "path", p));
@@ -494,7 +597,7 @@ partial class Desk
         Item(menu, "Revision history…", RevisionDialog);
         OpenMenu(menu, "ProjectMenu");
     }
-    static void Item(ContextMenu m, string label, Action act)
+    static void Item(MenuFlyout m, string label, Action act)
     {
         var i = new MenuItem { Header = label };
         i.Click += delegate
@@ -503,15 +606,14 @@ partial class Desk
         };
         m.Items.Add(i);
     }
-    void OpenMenu(ContextMenu m, string anchor)
+    void OpenMenu(MenuFlyout m, string anchor)
     {
-        m.PlacementTarget = Ui<Button>(anchor);
-        m.Placement = PlacementMode.Bottom;
-        m.IsOpen = true;
+        m.Placement = PlacementMode.BottomEdgeAlignedLeft;
+        m.ShowAt(Ui<Button>(anchor));
     }
     void Delivery()
     {
-        var m = new ContextMenu();
+        var m = new MenuFlyout();
         foreach (var pair in new[] { new[] { "H.264 · MP4", "h264" }, new[] { "HEVC · MP4", "hevc" },
                                      new[] { "ProRes · MOV", "prores" }, new[] { "DNxHR · MOV", "dnxhr" },
                                      new[] { "Audio mix · WAV", "wav" } })
@@ -532,7 +634,7 @@ partial class Desk
             Say("Saved " + path);
             if (command == "export")
             {
-                Process.Start("explorer.exe", "/select,\"" + path + "\"");
+                Platform.Reveal(path);
                 return;
             }
             var panel = Stack();
@@ -549,37 +651,41 @@ partial class Desk
             location.IsReadOnly = true;
             foreach (var entry in Data.Rows(result, "report"))
                 Hint(panel, Convert.ToString(entry));
-            panel.Children.Add(ButtonOf("Copy XML path", delegate { Clipboard.SetText(path); }));
-            panel.Children.Add(ButtonOf("Show file in Explorer",
-                                        delegate { Process.Start("explorer.exe", "/select,\"" + path + "\""); }));
+            panel.Children.Add(ButtonOf("Copy XML path", async delegate {
+                if (w.Clipboard != null)
+                    await w.Clipboard.SetTextAsync(path);
+            }));
+            panel.Children.Add(ButtonOf(Platform.Windows ? "Show file in Explorer" : "Show file in folder",
+                                        delegate { Platform.Reveal(path); }));
             var editor = Data.Str(result, "editor");
             if (command == "resolve" && File.Exists(editor))
             {
                 panel.Children.Add(ButtonOf("Open DaVinci Resolve", delegate {
                     dialog.Close();
-                    var active = Process.GetProcessesByName("Resolve").FirstOrDefault(
-                        process => process.MainWindowHandle != IntPtr.Zero);
-                    if (active != null)
-                        SetForegroundWindow(active.MainWindowHandle);
-                    else
-                        Process.Start(editor);
+                    var active = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(editor)).FirstOrDefault();
+                    if (active == null || !Platform.Raise(active))
+                    {
+                        if (active == null)
+                            Process.Start(new ProcessStartInfo(editor) { UseShellExecute = false });
+                        else
+                            Say("Resolve is already open. Switch to its window.");
+                    }
                 }, true));
             }
-            dialog.ShowDialog();
+            await dialog.ShowDialog(w);
         });
     }
     async void Import()
     {
-        var d = new OpenFileDialog { Multiselect = true,
-                                     Filter = "Video, audio and " +
-                                              "images|*.mp4;*.mov;*.mkv;*.avi;*.mxf;*.m4v;*.webm;*.wav;*.mp3;*.aac;*." +
-                                              "flac;*.png;*.jpg;*.jpeg|All files|*.*" };
-        if (d.ShowDialog(w) != true)
+        var files = await PickFiles(w, "Import media", true, null, "Video, audio and images",
+                                    "*.mp4;*.mov;*.mkv;*.avi;*.mxf;*.m4v;*.webm;*.wav;*.mp3;*.aac;*.flac;*.png;*.jpg;*.jpeg",
+                                    "All files", "*");
+        if (files.Length == 0)
             return;
         await Work("Importing media", async delegate {
-            Apply(await Call("add", "paths", d.FileNames));
+            Apply(await Call("add", "paths", files));
             await LoadThumbnails(Rows(timeline, "media")
-                .Where(m => d.FileNames.Any(p => Path.GetFileName(p) == Data.Str(m, "name"))));
+                .Where(m => files.Any(p => Path.GetFileName(p) == Data.Str(m, "name"))));
             Say("Media imported");
         });
     }
@@ -601,8 +707,6 @@ partial class Desk
         FillBin();
         Draw();
     }
-    [DllImport("user32.dll")]
-    static extern bool SetForegroundWindow(IntPtr hwnd);
     async void Checkout()
     {
         if (live != null)
@@ -612,7 +716,8 @@ partial class Desk
                 var process = Process.GetProcessById((int)Data.Num(live, "pid"));
                 if (!process.HasExited)
                 {
-                    SetForegroundWindow(process.MainWindowHandle);
+                    if (!Platform.Raise(process))
+                        Say("FilmCraft live is open. Switch to its window to see edits.");
                     return;
                 }
             }
@@ -665,20 +770,16 @@ partial class Desk
         }
         BuildInspector();
     }
-    static BitmapSource Bitmap(string path)
+    static Bitmap Bitmap(string path)
     {
-        var b = new BitmapImage();
-        b.BeginInit();
-        b.CacheOption = BitmapCacheOption.OnLoad;
-        b.UriSource = new Uri(Path.GetFullPath(path));
-        b.EndInit();
-        b.Freeze();
-        return b;
+        // Decodes fully, so the file can be deleted straight after.
+        using (var stream = File.OpenRead(path))
+            return new Bitmap(stream);
     }
-    BitmapSource Thumb(J m)
+    Bitmap Thumb(J m)
     {
         string id = Data.Str(m, "id");
-        BitmapSource image;
+        Bitmap image;
         if (thumbs.TryGetValue(id, out image))
             return image;
         string file = Path.Combine(assets, Path.GetFileNameWithoutExtension(Data.Str(m, "name")) + ".jpg");
@@ -691,8 +792,7 @@ partial class Desk
     }
     void FillBin()
     {
-        var query = Ui<TextBox>("MediaFilter").Text;
-        Ui<TextBlock>("FilterHint").Visibility = query.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        var query = Text(Ui<TextBox>("MediaFilter"));
         var prev = bin.SelectedItem as ListBoxItem;
         long keep = prev == null ? -1 : (long)Data.Num((J)prev.Tag, "id");
         bin.Items.Clear();
@@ -702,7 +802,7 @@ partial class Desk
         {
             var row = new Grid();
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(65) });
-            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             var pic = new Border { Height = 42, CornerRadius = new CornerRadius(4), ClipToBounds = true,
                                    Background = BrushOf("#293138") };
             var img = Thumb(m);
@@ -722,7 +822,7 @@ partial class Desk
             if (Data.Num(m, "id") == keep)
                 bin.SelectedItem = li;
         }
-        if (bin.SelectedItem == null && bin.Items.Count > 0)
+        if (bin.SelectedItem == null && bin.ItemCount > 0)
             bin.SelectedIndex = 0;
     }
     void PositionText()
@@ -734,7 +834,7 @@ partial class Desk
     {
         seekToken++;
         delayed.Stop();
-        if (!busy && !playing && Dur > 0 && !closing && Ui<Grid>("Workspace").Visibility == Visibility.Visible)
+        if (!busy && !playing && Dur > 0 && !closing && Ui<Grid>("Workspace").IsVisible)
             delayed.Start();
     }
     async void Preview()
@@ -799,15 +899,19 @@ partial class Desk
         catch (IOException)
         {
         }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
     void StopPlayback()
     {
         playToken++;
         playing = false;
         ticker.Stop();
-        player.Stop();
         player.Close();
-        player.Visibility = Visibility.Collapsed;
+        playerView.IsVisible = false;
+        playerView.Source = null;
+        frame.IsVisible = true;
         Ui<Button>("Play").Content = "▶";
         Clean(nextProxy);
         nextProxy = null;
@@ -822,6 +926,11 @@ partial class Desk
         {
             StopPlayback();
             SchedulePreview();
+            return;
+        }
+        if (!player.Available)
+        {
+            Say(player.Problem);
             return;
         }
         if (pos >= Dur - 1 / Fps)
@@ -851,9 +960,9 @@ partial class Desk
             chunkFile = file;
             chunkStart = Data.Num(r, "start");
             chunkEnd = Data.Num(r, "end");
-            player.Source = new Uri(file);
-            player.Visibility = Visibility.Visible;
-            player.Play();
+            player.Open(file);
+            playerView.IsVisible = true;
+            frame.IsVisible = false;
             ticker.Start();
             Say("Playing sequence");
             if (chunkEnd < Dur - .5 / Fps)
@@ -866,21 +975,6 @@ partial class Desk
                 StopPlayback();
                 Say(ex.Message);
             }
-        }
-    }
-}
-static class Program
-{
-    [STAThread]
-    static void Main()
-    {
-        var app = new Application();
-        var asm = Assembly.GetExecutingAssembly();
-        using (var stream = asm.GetManifestResourceStream("Studio.xaml"))
-        {
-            var view = (Window)XamlReader.Load(stream);
-            new Desk(view);
-            app.Run(view);
         }
     }
 }

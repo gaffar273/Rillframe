@@ -4,8 +4,19 @@ import os
 from pathlib import Path
 
 
+def transfer_dir():
+    """Where Rillframe leaves prepared timelines (same rule as the engine)."""
+    override = os.environ.get("CUTLINE_RESOLVE_DIR")
+    if override:
+        return Path(override)
+    local = os.environ.get("LOCALAPPDATA")
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(local) if local else Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".local" / "share"
+    return base / "Cutline" / "Resolve"
+
+
 def import_rillframe_timeline(editor):
-    pointer = Path(os.environ["LOCALAPPDATA"]) / "Cutline" / "Resolve" / "latest.json"
+    pointer = transfer_dir() / "latest.json"
     if not pointer.is_file():
         raise RuntimeError("Choose Resolve in Rillframe to prepare a timeline first.")
     transfer = json.loads(pointer.read_text(encoding="utf-8"))

@@ -1,12 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
-using Microsoft.Win32;
+using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using J = System.Collections.Generic.Dictionary<string, object>;
+using Path = System.IO.Path;
+using Shape = Avalonia.Controls.Shapes.Path;
 
 namespace Cutline
 {
@@ -17,7 +23,7 @@ partial class Desk
     void EnterProject(string path, J data)
     {
         session = path;
-        recentPaths.RemoveAll(p => String.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+        recentPaths.RemoveAll(p => String.Equals(p, path, PathCase));
         recentPaths.Insert(0, path);
         if (recentPaths.Count > 24)
             recentPaths.RemoveRange(24, recentPaths.Count - 24);
@@ -33,8 +39,8 @@ partial class Desk
         waves.Clear();
         frame.Source = null;
         mode = "Assistant";
-        Ui<Grid>("Launcher").Visibility = Visibility.Collapsed;
-        Ui<Grid>("Workspace").Visibility = Visibility.Visible;
+        Ui<Grid>("Launcher").IsVisible = false;
+        Ui<Grid>("Workspace").IsVisible = true;
         Apply(data);
         Save();
         Say(Data.Get(data, "task") == null ? "Project ready" : "Saved editing run ready to resume");
@@ -42,8 +48,8 @@ partial class Desk
 
     void ShowProjects()
     {
-        Ui<Grid>("Workspace").Visibility = Visibility.Collapsed;
-        Ui<Grid>("Launcher").Visibility = Visibility.Visible;
+        Ui<Grid>("Workspace").IsVisible = false;
+        Ui<Grid>("Launcher").IsVisible = true;
         w.Title = "Projects | Rillframe";
         var cover = Path.Combine(assets, "Sintel-cover.jpg");
         if (File.Exists(cover))
@@ -54,12 +60,12 @@ partial class Desk
             .OrderByDescending(p => File.GetLastWriteTimeUtc(Path.Combine(p, "session.json")));
         var paths = new[] { session }.Concat(recentPaths).Concat(saved)
             .Where(p => !String.IsNullOrWhiteSpace(p) && File.Exists(Path.Combine(p, "session.json")))
-            .Distinct(StringComparer.OrdinalIgnoreCase).Take(8);
+            .Distinct(Platform.Windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).Take(8);
         foreach (string path in paths)
         {
             var manifest = Path.Combine(path, "session.json");
             J document;
-            try { document = Data.Json().Deserialize<J>(File.ReadAllText(manifest)); }
+            try { document = Data.ParseMap(File.ReadAllText(manifest)); }
             catch (Exception) { continue; }
             if (document == null || Data.Str(document, "name").Length == 0)
                 continue;
@@ -67,16 +73,13 @@ partial class Desk
             string title = Data.Str(document, "name");
             int revisions = Data.Rows(document, "history").Length;
             var open = ButtonOf(title, () => OpenSession(target));
-            open.Style = (Style)recent.FindResource("RecentProjectButton");
-            open.ContentTemplate = (DataTemplate)recent.FindResource("RecentProjectContent");
-            open.Content = new {
-                Title = title,
-                Detail = Data.Get(document, "task") == null
+            open.Classes.Add("recent");
+            open.Content = RecentRow(title,
+                Data.Get(document, "task") == null
                     ? revisions + (revisions == 1 ? " saved revision" : " saved revisions") : "Editing run in progress",
-                Modified = File.GetLastWriteTime(manifest).ToString("dd MMM yyyy")
-            };
-            open.ToolTip = title + Environment.NewLine + target;
-            System.Windows.Automation.AutomationProperties.SetName(open, title);
+                File.GetLastWriteTime(manifest).ToString("dd MMM yyyy", CultureInfo.InvariantCulture));
+            Tip(open, title + Environment.NewLine + target);
+            AutomationProperties.SetName(open, title);
             recent.Children.Add(open);
         }
         int count = recent.Children.Count;
@@ -85,6 +88,36 @@ partial class Desk
             recent.Children.Add(new TextBlock { Text = "Your saved projects will appear here.", Foreground = Muted,
                                                 Margin = new Thickness(16, 14, 16, 14) });
         Ui<Button>("LaunchContinue").IsEnabled = !String.IsNullOrEmpty(session) && File.Exists(Path.Combine(session, "session.json"));
+    }
+
+    static StringComparison PathCase
+    {
+        get { return Platform.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal; }
+    }
+    static Control RecentRow(string title, string detail, string modified)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        grid.Children.Add(new Border {
+            Width = 34, Height = 34, CornerRadius = new CornerRadius(6), VerticalAlignment = VerticalAlignment.Center,
+            Background = BrushOf("#243331"),
+            Child = new Shape { Width = 18, Height = 15, Stretch = Stretch.Uniform, Stroke = BrushOf("#ABD3C2"),
+                               StrokeThickness = 1.3, HorizontalAlignment = HorizontalAlignment.Center,
+                               VerticalAlignment = VerticalAlignment.Center,
+                               Data = Geometry.Parse("M2,2 H19 V15 H2 Z M2,6 H19 M6,2 L9,6 M11,2 L14,6") } });
+        var words = new StackPanel { Margin = new Thickness(12, 0, 20, 0), VerticalAlignment = VerticalAlignment.Center };
+        var name = Label(title, 14, Ink);
+        name.FontWeight = FontWeight.SemiBold;
+        words.Children.Add(name);
+        var info = Label(detail, 12, Muted);
+        info.Margin = new Thickness(0, 2, 0, 0);
+        words.Children.Add(info);
+        Grid.SetColumn(words, 1);
+        grid.Children.Add(words);
+        var date = Label(modified, 12, Muted);
+        date.TextAlignment = TextAlignment.Right;
+        Grid.SetColumn(date, 2);
+        grid.Children.Add(date);
+        return grid;
     }
 
     async void ProjectHome()
@@ -96,17 +129,18 @@ partial class Desk
         });
     }
 
-    void BrowseProject()
+    async void BrowseProject()
     {
-        var picker = new OpenFileDialog { Title = "Open a Rillframe or FilmCraft project",
-            InitialDirectory = Path.Combine(home, "Sessions"),
-            Filter = "Project files|session.json;*.fcproj|Rillframe project|session.json|FilmCraft project|*.fcproj" };
-        if (picker.ShowDialog(w) != true)
+        var picked = await PickFiles(w, "Open a Rillframe or FilmCraft project", false, Path.Combine(home, "Sessions"),
+                                     "Project files", "session.json;*.fcproj", "Rillframe project", "session.json",
+                                     "FilmCraft project", "*.fcproj");
+        var file = picked.FirstOrDefault();
+        if (file == null)
             return;
-        if (String.Equals(Path.GetExtension(picker.FileName), ".fcproj", StringComparison.OrdinalIgnoreCase))
-            Create(false, picker.FileName);
+        if (String.Equals(Path.GetExtension(file), ".fcproj", StringComparison.OrdinalIgnoreCase))
+            Create(false, file);
         else
-            OpenSession(Path.GetDirectoryName(picker.FileName));
+            OpenSession(Path.GetDirectoryName(file));
     }
 
     async void OpenSession(string path)
@@ -128,14 +162,18 @@ partial class Desk
 
     async void SaveProjectAs()
     {
-        var picker = new SaveFileDialog { Title = "Save project as a new folder", AddExtension = false,
-            Filter = "Rillframe project folder|*.*", FileName = Path.GetFileName(session) + " copy",
-            InitialDirectory = Path.GetDirectoryName(session) };
-        if (picker.ShowDialog(w) != true)
+        var options = new FilePickerSaveOptions { Title = "Save project as a new folder",
+            SuggestedFileName = Path.GetFileName(session) + " copy", ShowOverwritePrompt = false };
+        var parent = Path.GetDirectoryName(session);
+        if (Directory.Exists(parent))
+            options.SuggestedStartLocation = await w.StorageProvider.TryGetFolderFromPathAsync(parent);
+        var target = await w.StorageProvider.SaveFilePickerAsync(options);
+        var destination = target == null ? null : target.TryGetLocalPath();
+        if (destination == null)
             return;
         await Work("Copying project revisions", async delegate {
-            var data = await Call("save_as", "destination", picker.FileName, "draft", draft);
-            EnterProject(picker.FileName, data);
+            var data = await Call("save_as", "destination", destination, "draft", draft);
+            EnterProject(destination, data);
             Say("Working in the saved project copy");
         });
     }

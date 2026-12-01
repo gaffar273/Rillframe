@@ -19,10 +19,9 @@ Type: files; Name: "{userprograms}\Cutline\Cutline.lnk"
 Type: dirifempty; Name: "{userprograms}\Cutline"
 Type: files; Name: "{userappdata}\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility\Cutline Import Timeline.py"
 [Files]
-Source: "..\dist\Rillframe.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\cutline-engine.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\Sample\*"; DestDir: "{app}\Sample"; Flags: ignoreversion
+Source: "..\dist\app\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\resolve\Rillframe Import Timeline.py"; DestDir: "{userappdata}\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility"; Flags: ignoreversion
+Source: "..\resolve\Rillframe Bridge.py"; DestDir: "{userappdata}\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility"; Flags: ignoreversion
 [Icons]
 Name: "{group}\Rillframe"; Filename: "{app}\Rillframe.exe"
 

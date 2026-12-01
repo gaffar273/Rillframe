@@ -1,0 +1,106 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Cutline.App" RequestedThemeVariant="Dark">
+ <Application.Styles>
+  <FluentTheme>
+   <FluentTheme.Palettes>
+    <ColorPaletteResources x:Key="Dark" Accent="#A2E6C8" RegionColor="#101214" />
+   </FluentTheme.Palettes>
+  </FluentTheme>
+
+  <Style Selector="Window">
+   <Setter Property="Foreground" Value="#E8EBED"/>
+   <Setter Property="FontSize" Value="13"/>
+  </Style>
+
+  <!-- Flat buttons that dim on hover and press, as in the Windows design. -->
+  <Style Selector="Button">
+   <Setter Property="Foreground" Value="#D6DCE0"/>
+   <Setter Property="Background" Value="#293034"/>
+   <Setter Property="BorderThickness" Value="0"/>
+   <Setter Property="Padding" Value="10,6"/>
+   <Setter Property="Margin" Value="2"/>
+   <Setter Property="CornerRadius" Value="5"/>
+   <Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="HorizontalContentAlignment" Value="Center"/>
+   <Setter Property="VerticalContentAlignment" Value="Center"/>
+  </Style>
+  <Style Selector="Button:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+   <Setter Property="Background" Value="{TemplateBinding Background}"/>
+   <Setter Property="Foreground" Value="{TemplateBinding Foreground}"/>
+   <Setter Property="BorderBrush" Value="{TemplateBinding BorderBrush}"/>
+   <Setter Property="Opacity" Value="0.74"/>
+  </Style>
+  <Style Selector="Button:pressed /template/ ContentPresenter#PART_ContentPresenter">
+   <Setter Property="Background" Value="{TemplateBinding Background}"/>
+   <Setter Property="Foreground" Value="{TemplateBinding Foreground}"/>
+   <Setter Property="BorderBrush" Value="{TemplateBinding BorderBrush}"/>
+   <Setter Property="Opacity" Value="0.55"/>
+  </Style>
+  <Style Selector="Button:disabled /template/ ContentPresenter#PART_ContentPresenter">
+   <Setter Property="Background" Value="{TemplateBinding Background}"/>
+   <Setter Property="Foreground" Value="{TemplateBinding Foreground}"/>
+   <Setter Property="BorderBrush" Value="{TemplateBinding BorderBrush}"/>
+   <Setter Property="Opacity" Value="0.34"/>
+  </Style>
+
+  <Style Selector="TextBox">
+   <Setter Property="Foreground" Value="#E5EAEC"/>
+   <Setter Property="Background" Value="#15191C"/>
+   <Setter Property="BorderBrush" Value="#364044"/>
+   <Setter Property="BorderThickness" Value="1"/>
+   <Setter Property="CaretBrush" Value="#A1E8CB"/>
+   <Setter Property="SelectionBrush" Value="#456A61"/>
+   <Setter Property="Padding" Value="8,6"/>
+   <Setter Property="MinHeight" Value="30"/>
+   <Setter Property="CornerRadius" Value="5"/>
+   <Setter Property="VerticalContentAlignment" Value="Center"/>
+  </Style>
+  <Style Selector="TextBox:pointerover /template/ Border#PART_BorderElement">
+   <Setter Property="Background" Value="#181D20"/>
+   <Setter Property="BorderBrush" Value="#46525A"/>
+  </Style>
+  <Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
+   <Setter Property="Background" Value="#15191C"/>
+   <Setter Property="BorderBrush" Value="#A2E6C8"/>
+   <Setter Property="BorderThickness" Value="1"/>
+  </Style>
+  <Style Selector="TextBox:focus">
+   <Setter Property="Foreground" Value="#E5EAEC"/>
+  </Style>
+
+  <Style Selector="ListBox">
+   <Setter Property="Background" Value="Transparent"/>
+   <Setter Property="Foreground" Value="#DBE1E4"/>
+   <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+  </Style>
+  <Style Selector="ListBoxItem">
+   <Setter Property="Padding" Value="5"/>
+   <Setter Property="Margin" Value="0,1"/>
+   <Setter Property="CornerRadius" Value="5"/>
+   <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+  </Style>
+  <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+   <Setter Property="Background" Value="#242B2E"/>
+  </Style>
+  <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+   <Setter Property="Background" Value="#2C3C39"/>
+   <Setter Property="Foreground" Value="#E7EDEE"/>
+  </Style>
+
+  <Style Selector="ComboBox">
+   <Setter Property="Foreground" Value="#E1E9EA"/>
+   <Setter Property="Background" Value="#283034"/>
+   <Setter Property="BorderBrush" Value="#3B454A"/>
+   <Setter Property="CornerRadius" Value="4"/>
+   <Setter Property="HorizontalAlignment" Value="Stretch"/>
+  </Style>
+  <Style Selector="ComboBox:pointerover /template/ Border#Background">
+   <Setter Property="Background" Value="#2E373B"/>
+  </Style>
+
+  <Style Selector="Separator">
+   <Setter Property="Background" Value="#353B3F"/>
+  </Style>
+ </Application.Styles>
+</Application>

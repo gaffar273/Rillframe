@@ -80,7 +80,7 @@ impl Connection {
         ensure!(out.is_file(), "FilmCraft did not save its live state");
         Ok(())
     }
-    pub fn edit(&self, original: &Path, out: &Path, commands: &[Value]) -> Result<()> {
+    pub fn edit(&self, original: &Path, out: &Path, commands: &[Value]) -> Result<Vec<Value>> {
         self.check_document()?;
         let scratch = tempfile::tempdir()?;
         let checkpoint = scratch.path().join("live.fcproj");
@@ -95,8 +95,9 @@ impl Connection {
             .collect::<Vec<_>>()
             .join("\n");
         lines.push('\n');
-        self.call(&["run", "-"], Some(&lines))?;
-        self.capture(out)
+        let reports = editor::reports(&self.call(&["run", "-"], Some(&lines))?);
+        self.capture(out)?;
+        Ok(reports)
     }
     pub fn save(&self) -> Result<()> {
         self.check_document()?;

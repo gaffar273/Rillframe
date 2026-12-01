@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- One desktop app for Windows and Linux. Build it with build.ps1 (Windows) or build.sh (Linux). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>Rillframe</AssemblyName>
+    <RootNamespace>Cutline</RootNamespace>
+    <Version>0.3.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
+    <ApplicationManifest Condition="'$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('win'))">app.manifest</ApplicationManifest>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- Controls are looked up by name; generated fields would clash with TopLevel members. -->
+    <AvaloniaNameGeneratorIsEnabled>false</AvaloniaNameGeneratorIsEnabled>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Remove="Sample/**" />
+    <Compile Remove="bin/**;obj/**" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.23" />
+    <!-- Video playback. Linux uses the system libvlc (sudo apt install vlc); Windows bundles it. -->
+    <PackageReference Include="LibVLCSharp" Version="3.10.2" />
+    <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24"
+                      Condition="'$(RuntimeIdentifier)' == '' Or $(RuntimeIdentifier.StartsWith('win'))" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Only what preview playback needs: decode MP4/H.264/AAC into memory and play audio. -->
+    <VlcWindowsX64IncludeFiles Include="libvlc.dll;libvlccore.dll;plugins\access\libfilesystem_plugin.dll;plugins\codec\libavcodec_plugin.dll;plugins\demux\libmp4_plugin.dll;plugins\demux\libes_plugin.dll;plugins\packetizer\%2A;plugins\audio_output\%2A;plugins\audio_filter\%2A;plugins\audio_mixer\%2A;plugins\video_chroma\%2A;plugins\video_output\libvmem_plugin.dll" />
+    <!-- The app is published for x64 only; keep the other architectures out. -->
+    <VlcWindowsX86IncludeFiles Include="libvlc.dll" />
+    <VlcWindowsArm64IncludeFiles Include="libvlc.dll" />
+  </ItemGroup>
+</Project>

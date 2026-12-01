@@ -1,0 +1,82 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Cutline.ModelConnectionWindow"
+        Title="Model connection" Width="514" SizeToContent="Height" CanResize="False"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Background="#191F22"
+        Foreground="#E8EEEF" FontSize="13">
+ <Window.Styles>
+  <Style Selector="RadioButton.mode">
+   <Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Foreground" Value="#ACBABD"/>
+   <Setter Property="Height" Value="34"/>
+   <Setter Property="HorizontalAlignment" Value="Stretch"/>
+   <Setter Property="Template">
+    <ControlTemplate>
+     <Border Name="Surface" CornerRadius="5" Background="Transparent" BorderThickness="1" BorderBrush="Transparent">
+      <ContentPresenter Content="{TemplateBinding Content}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+     </Border>
+    </ControlTemplate>
+   </Setter>
+  </Style>
+  <Style Selector="RadioButton.mode:pointerover /template/ Border#Surface"><Setter Property="Background" Value="#263134"/></Style>
+  <Style Selector="RadioButton.mode:checked /template/ Border#Surface"><Setter Property="Background" Value="#2C423B"/></Style>
+  <Style Selector="RadioButton.mode:checked"><Setter Property="Foreground" Value="#B5EED4"/><Setter Property="FontWeight" Value="SemiBold"/></Style>
+  <Style Selector="RadioButton.mode:focus-visible /template/ Border#Surface"><Setter Property="BorderBrush" Value="#A2E6C8"/></Style>
+  <Style Selector="TextBlock.field">
+   <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#D5DEDF"/>
+   <Setter Property="Margin" Value="0,15,0,6"/>
+  </Style>
+  <Style Selector="Button.picker">
+   <Setter Property="Height" Value="36"/><Setter Property="Margin" Value="0"/>
+   <Setter Property="Padding" Value="14,0"/><Setter Property="Background" Value="#2C3539"/>
+   <Setter Property="Foreground" Value="#E3E9E9"/>
+  </Style>
+  <Style Selector="TextBox, ComboBox">
+   <Setter Property="Height" Value="36"/>
+  </Style>
+ </Window.Styles>
+ <DockPanel Background="#191F22">
+  <Border DockPanel.Dock="Bottom" Background="#151B1E" BorderBrush="#30393C" BorderThickness="0,1,0,0" Padding="22,12">
+   <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+    <Button Name="Cancel" Classes="picker" Content="Cancel" IsCancel="True" Background="Transparent" Margin="0,0,8,0"/>
+    <Button Name="Commit" Classes="picker" Content="Save connection" IsDefault="True"
+            Background="#A2E6C8" Foreground="#142920" FontWeight="SemiBold"/>
+   </StackPanel>
+  </Border>
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+   <StackPanel Margin="22,18,22,22">
+    <TextBlock FontSize="19" FontWeight="SemiBold" Foreground="#EDF3F2" Text="Inference source" Margin="0,0,0,10"/>
+    <Border Background="#111719" BorderBrush="#303B3D" BorderThickness="1" CornerRadius="7" Padding="3">
+     <UniformGrid Rows="1">
+      <RadioButton Name="LocalMode" GroupName="Source" Classes="mode" Content="Local GGUF"/>
+      <RadioButton Name="ApiMode" GroupName="Source" Classes="mode" Content="API endpoint"/>
+     </UniformGrid>
+    </Border>
+    <StackPanel Name="LocalFields">
+     <TextBlock Classes="field" Text="Runtime executable (llama-server)"/>
+     <DockPanel>
+      <Button Name="BrowseRuntime" DockPanel.Dock="Right" Classes="picker" Margin="8,0,0,0"
+              Content="Browse…" AutomationProperties.Name="Browse for llama-server executable"/>
+      <TextBox Name="Server" Text="" Watermark="Choose llama-server" AutomationProperties.Name="Runtime executable"/>
+     </DockPanel>
+     <TextBlock Classes="field" Text="GGUF model"/>
+     <DockPanel>
+      <Button Name="BrowseModel" DockPanel.Dock="Right" Classes="picker" Margin="8,0,0,0"
+              Content="Browse…" AutomationProperties.Name="Browse for GGUF model"/>
+      <ComboBox Name="Models" PlaceholderText="Choose a GGUF file" AutomationProperties.Name="GGUF model"/>
+     </DockPanel>
+    </StackPanel>
+    <StackPanel Name="ApiFields" IsVisible="False">
+     <TextBlock Classes="field" Text="API base URL"/>
+     <TextBox Name="Endpoint" Text="" AutomationProperties.Name="API base URL"/>
+     <TextBlock Classes="field" Text="Served model name"/>
+     <TextBox Name="Model" Text="" AutomationProperties.Name="Served model name"/>
+     <TextBlock Classes="field" Text="API key (optional)"/>
+     <TextBox Name="Key" Text="" PasswordChar="•" AutomationProperties.Name="API key"/>
+     <TextBlock Text="The endpoint receives your brief and timeline metadata. The key stays in memory."
+                Foreground="#A5B2B5" Margin="0,8,0,0" FontSize="12" TextWrapping="Wrap"/>
+    </StackPanel>
+   </StackPanel>
+  </ScrollViewer>
+ </DockPanel>
+</Window>
