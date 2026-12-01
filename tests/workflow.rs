@@ -97,6 +97,19 @@ fn actual_edit_render_transfer_and_recover() {
     let dir = tmp.path().join("session");
     let mut s = Session::new(&dir, "Assembly", None).unwrap();
     assert!(Session::open(&dir).is_err());
+    let corrupt = tmp.path().join("truncated.mp4");
+    fs::write(&corrupt, b"\0\0\0\x18ftypmp42truncated").unwrap();
+    let before = s.status().unwrap();
+    let error = s
+        .edit(
+            &[editor::command("file.import", json!({"paths":[corrupt]}))],
+            "Import corrupt media",
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("truncated.mp4"), "{error}");
+    assert_eq!(s.status().unwrap(), before);
     let state = s
         .edit(
             &[editor::command("file.import", json!({"paths":[src]}))],

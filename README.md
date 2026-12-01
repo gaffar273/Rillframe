@@ -18,6 +18,8 @@ The assistant plans from source names, instructions and timeline metadata. Beyon
 
 ## DaVinci Resolve
 
+You can import footage, edit manually or with the agent, preview and export video entirely in Rillframe. The Resolve handoff is optional.
+
 Choose **Resolve ↗** on the toolbar to prepare an editable Final Cut Pro 7 XML timeline. When external scripting connects to an open project, Rillframe imports the timeline and selects Resolve’s Edit page. With the Windows installer or the Linux install.sh, **Workspace → Scripts → Rillframe Import Timeline** in Resolve imports the most recently prepared timeline into the active project. Resolve scans for new menu scripts at startup. The transfer dialog also offers **Copy XML path** for the standard **Ctrl+Shift+I** timeline importer.
 
 To let the assistant work inside Resolve itself, including the free version, choose **Workspace → Scripts → Rillframe Bridge** in Resolve and leave it running. While it runs, **Resolve ↗** imports the timeline without further steps, and the engine's `resolve_agent` command plans a brief and carries it out in the open Resolve project: new timelines, placing source excerpts, cuts, trims, moves, removals, markers, transforms, primary colour (CDL), tracks, Text+ titles and scene-cut detection. Resolve's scripting cannot trim or move a clip, so those steps replace the clip with new pieces cut from its source and drop any grade on it; transitions, speed, audio levels and keyframes are not available by this route, and Rillframe keeps no revisions of work done in Resolve. Delete bridge.json in the transfer folder, or close Resolve, to stop the bridge.

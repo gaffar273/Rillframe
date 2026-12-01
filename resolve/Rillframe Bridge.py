@@ -35,10 +35,26 @@ def transfer_dir():
     return base / "Cutline" / "Resolve"
 
 
-def write_json(path, value):
+def write_json(path, value, *, existing=False):
     scratch = path.with_name(path.name + ".tmp")
     scratch.write_text(json.dumps(value), encoding="utf-8")
-    os.replace(scratch, path)
+    try:
+        for attempt in range(20):
+            if existing and not path.exists():
+                return False
+            try:
+                os.replace(scratch, path)
+                return True
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                # Windows can briefly deny replacement while another process reads the file.
+                time.sleep(0.01)
+    finally:
+        try:
+            scratch.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def number(value, fallback=0.0):
@@ -595,8 +611,12 @@ def serve(resolve, folder=None, idle_exit=None, poll=0.2):
     write_json(heartbeat, {"pid": os.getpid(), "time": time.time(), "version": VERSION})
     print("Rillframe Bridge is running. Leave this open while Rillframe edits in Resolve.")
     last_work = time.time()
+    next_heartbeat = time.monotonic() + 1
     while heartbeat.exists():
-        write_json(heartbeat, {"pid": os.getpid(), "time": time.time(), "version": VERSION})
+        if time.monotonic() >= next_heartbeat:
+            if not write_json(heartbeat, {"pid": os.getpid(), "time": time.time(), "version": VERSION}, existing=True):
+                break
+            next_heartbeat = time.monotonic() + 1
         for path in sorted(requests.glob("*.json")):
             try:
                 request = json.loads(path.read_text(encoding="utf-8"))

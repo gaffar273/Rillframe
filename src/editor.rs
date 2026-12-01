@@ -122,6 +122,20 @@ pub fn cli(
         stderr.rewind()?;
         let mut message = String::new();
         stderr.read_to_string(&mut message)?;
+        if message.trim().is_empty() {
+            stdout.rewind()?;
+            let mut output = String::new();
+            stdout.read_to_string(&mut output)?;
+            if let Some(error) = reports(&output)
+                .iter()
+                .rev()
+                .filter_map(|report| report["error"].as_str())
+                .find(|error| !error.trim().is_empty())
+            {
+                bail!("FilmCraft: {error}");
+            }
+            bail!("FilmCraft failed while running {} ({status})", args[0]);
+        }
         bail!("FilmCraft: {}", message.trim());
     }
     stdout.rewind()?;
