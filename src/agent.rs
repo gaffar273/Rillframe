@@ -43,92 +43,122 @@ fn normalize_plan(items: &mut [Milestone], names: &[&str]) {
         }
     }
 }
+/// What happened to one milestone when its shot was bound.
+enum Bound {
+    Shot(Action, Value),
+    Ask(String, Vec<Value>),
+}
+/// Picture steps: the engine resolves destination and interval from the brief and the editor
+/// state, and checks the model's proposed source by reading it. Nothing else decides the shot.
+#[allow(clippy::too_many_arguments)]
+fn bind_picture(
+    s: &Session,
+    view: &Value,
+    model: Option<&Model>,
+    task: &Task,
+    op: &str,
+    shot: &Value,
+    nominee: Option<u64>,
+    excerpts: &[crate::footage::Excerpt],
+    tried: &mut Vec<Value>,
+) -> Result<Bound> {
+    use crate::shots;
+    let terms = shots::terms(&task.brief);
+    let focus = crate::project::focus_context(&task.focus, view);
+    let req = match shots::request(op, &terms, &focus, view, shot) {
+        shots::Resolved::Ask(q) => return Ok(Bound::Ask(q, vec![])),
+        shots::Resolved::Ready(r) => r,
+    };
+    for n in &req.notes {
+        emit(n);
+    }
+    // Sources whose logged descriptions mention the text are read first; they prove nothing.
+    let hints: Vec<u64> = excerpts
+        .iter()
+        .filter(|e| req.words.iter().any(|w| crate::shots::shows(&e.picture, w)))
+        .map(|e| e.item)
+        .collect();
+    let mut looker = match crate::shots::Reader::find(model) {
+        Some(r) if !req.words.is_empty() => Some(shots::Looker::new(&s.current(), r)?),
+        _ => None,
+    };
+    Ok(match shots::choose(s, view, looker.as_mut(), &req, nominee, &hints, &task.brief, tried)? {
+        shots::Outcome::Bound { action, binding } => Bound::Shot(action, binding),
+        shots::Outcome::Ask { question, frames } => Bound::Ask(question, frames),
+    })
+}
+/// The source a model proposed for a shot, however it phrased it.
+fn proposed_item(shot: &Value, choices: &[crate::footage::Choice]) -> Option<u64> {
+    let by_label = shot.get("choice").and_then(|c| choices.iter().find(|x| *c == x.label)).map(|c| c.item);
+    by_label.or_else(|| shot.get("item").and_then(Value::as_u64))
+}
+#[allow(clippy::too_many_arguments)]
 fn bind_shots(
-    items: &[Milestone],
+    s: &Session,
+    items: &mut Vec<Milestone>,
     view: &Value,
     choices: &[crate::footage::Choice],
-) -> Result<Vec<Option<Action>>> {
-    items
-        .iter()
-        .map(|m| {
-            if !matches!(
-                m.operation.as_str(),
-                "cutaway" | "replace_picture" | "place_dialogue"
-            ) {
-                return Ok(None);
+    model: Option<&Model>,
+    task: &Task,
+    excerpts: &[crate::footage::Excerpt],
+    tried: &mut Vec<Value>,
+) -> Result<(Vec<Option<Action>>, Vec<Value>, Value)> {
+    let (mut actions, mut bindings, mut question) = (vec![], vec![], Value::Null);
+    for index in 0..items.len() {
+        let m = &items[index];
+        if matches!(m.operation.as_str(), "cutaway" | "replace_picture") {
+            let shot = m.shot.clone().unwrap_or(Value::Null);
+            let nominee = proposed_item(&shot, choices);
+            if nominee.is_none() && !shot.is_null() {
+                emit("The model proposed no source this project has; every source is checked instead");
             }
-            let mut spec = m
-                .shot
-                .clone()
-                .context("A shot choice must specify its item ID and exact source range")?;
-            let values = spec
-                .as_object_mut()
-                .context("A shot choice must be an object")?;
-            let label = values
-                .remove("choice")
-                .context("Select a source choice from the displayed candidates")?;
-            let chosen = choices
-                .iter()
-                .find(|c| label == c.label)
-                .context("Unknown source choice")?;
-            if m.operation == "place_dialogue" {
-                ensure!(
-                    chosen.dialogue,
-                    "Select a transcript excerpt for this dialogue edit"
-                );
-                let (start, end) = chosen.range.context("Missing dialogue timecodes")?;
-                let at = values
-                    .get("at")
-                    .and_then(Value::as_f64)
-                    .context("Missing dialogue destination")?;
-                let action = Action::Place {
-                    item: chosen.item,
-                    source: Some(start),
-                    duration: end - start,
-                    at,
-                    track: Some("V1".into()),
-                    insert: None,
-                };
-                editor::commands(&action, view)?;
-                return Ok(Some(action));
+            match bind_picture(s, view, model, task, &m.operation.clone(), &shot, nominee, excerpts, tried)? {
+                Bound::Shot(action, binding) => {
+                    actions.push(Some(action));
+                    bindings.push(binding);
+                }
+                Bound::Ask(q, frames) => {
+                    // The step cannot be bound: the plan stops here with the question instead.
+                    items.truncate(index);
+                    items.push(Milestone { operation: "clarify".into(), instruction: q.clone(), shot: None });
+                    actions.push(None);
+                    bindings.push(Value::Null);
+                    question = json!({"text":q,"frames":frames});
+                    break;
+                }
             }
-            values.insert("item".into(), json!(chosen.item));
-            values.insert("op".into(), json!(m.operation));
-            let action: Action = serde_json::from_value(spec)?;
-            editor::commands(&action, view)?;
-            if let Some((start, end)) = chosen.range {
-                let (source, duration) = match &action {
-                    Action::Cutaway {
-                        source, duration, ..
-                    } => (*source, *duration),
-                    Action::ReplacePicture { clip, source, .. } => {
-                        let target = crate::finishing::clip(view, *clip)?;
-                        (
-                            *source,
-                            target["sourceOut"].as_f64().unwrap_or(0.)
-                                - target["sourceIn"].as_f64().unwrap_or(0.),
-                        )
-                    }
-                    _ => unreachable!(),
-                };
-                ensure!(
-                    source < end && source + duration > start,
-                    "Requested source range does not contain the chosen evidence"
-                );
-            }
-            Ok(Some(action))
-        })
-        .collect()
+            continue;
+        }
+        if m.operation != "place_dialogue" {
+            actions.push(None);
+            bindings.push(Value::Null);
+            continue;
+        }
+        let spec = m.shot.clone().context("A dialogue choice must name its excerpt and destination")?;
+        let label = spec.get("choice").context("Select a source choice from the displayed candidates")?;
+        let chosen = choices.iter().find(|c| *label == c.label).context("Unknown source choice")?;
+        ensure!(chosen.dialogue, "Select a transcript excerpt for this dialogue edit");
+        let (start, end) = chosen.range.context("Missing dialogue timecodes")?;
+        let at = spec.get("at").and_then(Value::as_f64).context("Missing dialogue destination")?;
+        let action = Action::Place { item: chosen.item, source: Some(start), duration: end - start, at, track: Some("V1".into()), insert: None };
+        editor::commands(&action, view)?;
+        actions.push(Some(action));
+        bindings.push(Value::Null);
+    }
+    Ok((actions, bindings, question))
 }
 fn append_plan(
     task: &mut crate::project::Task,
     items: Vec<Milestone>,
-    bindings: Vec<Option<Action>>,
+    (bindings, frozen, question): (Vec<Option<Action>>, Vec<Value>, Value),
     excerpts: &[crate::footage::Excerpt],
     view: &Value,
 ) {
     task.shots.resize(task.plan.len(), None);
     task.shot_evidence.resize(task.plan.len(), Value::Null);
+    task.bindings.resize(task.plan.len(), Value::Null);
+    task.bindings.extend(frozen);
+    task.question = question;
     for (milestone, binding) in items.into_iter().zip(bindings) {
         let evidence = binding
             .as_ref()
@@ -266,6 +296,9 @@ fn transcript(s: &Session) -> Option<String> {
         3000,
     ))
 }
+fn progress_line(s: &str) {
+    emit(s)
+}
 pub fn emit(s: &str) {
     println!("{}", json!({"event":s}));
 }
@@ -307,12 +340,14 @@ pub fn run_in(
 ) -> Result<()> {
     ensure!(s.d.task.is_some(), "No brief to resume");
     let task = s.d.task.as_ref().unwrap();
+    let reads = task.bindings.iter().skip(task.stage).any(|b| b["request"]["words"].as_array().is_some_and(|w| !w.is_empty()));
     let frozen = editor_reviews
         && task.shots.len() == task.plan.len()
         && task
             .shots
             .get(task.stage..)
-            .is_some_and(|shots| shots.iter().all(Option::is_some));
+            .is_some_and(|shots| shots.iter().all(Option::is_some))
+        && (!reads || crate::shots::Reader::find(None).is_some());
     let model = if frozen {
         emit("Rendering the saved shot choices");
         None
@@ -880,8 +915,10 @@ pub fn run_in(
                         "Invalid review verdict"
                     );
                 }
-                let bindings = bind_shots(&review.corrections, &view, &choices)?;
+                let mut tried = task.attempts.clone();
+                let bindings = bind_shots(s, &mut review.corrections, &view, &choices, model.as_ref(), &task, &excerpts, &mut tried)?;
                 let t = s.d.task.as_mut().unwrap();
+                t.attempts = tried;
                 t.reviews.push(
                     json!({"verdict":review.verdict,"finding":review.finding,"revision":s.d.head}),
                 );
@@ -923,11 +960,14 @@ pub fn run_in(
                 if view["clips"].as_array().is_some_and(Vec::is_empty) {
                     ensure!(!matches!(p.plan[0].operation.as_str(),"trim"|"move"|"remove"|"split"|"gain"|"speed"|"transition"),"The timeline is empty. Use place to add a source excerpt, or clarify if the edit requires a missing timeline clip.");
                 }
-                let bindings = bind_shots(&p.plan, &view, &choices)?;
+                let mut tried = task.attempts.clone();
+                let bindings = bind_shots(s, &mut p.plan, &view, &choices, model.as_ref(), &task, &excerpts, &mut tried)?;
                 let t = s.d.task.as_mut().unwrap();
+                t.attempts = tried;
                 t.offset = 0;
+                let asked = bindings.2["text"].as_str().map(str::to_owned);
                 append_plan(t, p.plan, bindings, &excerpts, &view);
-                t.feedback.clear();
+                t.feedback = asked.unwrap_or_default();
                 s.save()?;
                 progress(s, "Plan", "Edit plan saved");
                 return Ok(plan_only);
@@ -1003,6 +1043,54 @@ pub fn run_in(
                         json!(action)["op"].as_str() == operation,
                         "Action type differs from the planned operation"
                     );
+                    let binding = task.bindings.get(task.stage).filter(|b| !b.is_null()).cloned();
+                    let picture = matches!(action, Action::Cutaway { .. } | Action::ReplacePicture { .. });
+                    if picture && binding.is_none() {
+                        // A model's direct answer is only a proposal: bind it first, then apply the
+                        // binding on the next pass. The model is not asked again for this step.
+                        let shot = json!(action);
+                        let nominee = shot["item"].as_u64();
+                        let mut tried = task.attempts.clone();
+                        let outcome = bind_picture(s, &view, model.as_ref(), &task, operation.unwrap_or(""), &shot, nominee, &excerpts, &mut tried)?;
+                        let t = s.d.task.as_mut().unwrap();
+                        t.attempts = tried;
+                        t.shots.resize(t.plan.len(), None);
+                        t.bindings.resize(t.plan.len(), Value::Null);
+                        match outcome {
+                            Bound::Shot(bound, frozen) => {
+                                t.shots[t.stage] = Some(bound);
+                                t.bindings[t.stage] = frozen;
+                                t.question = Value::Null;
+                                s.save()?;
+                                return Ok(false);
+                            }
+                            Bound::Ask(q, frames) => {
+                                t.feedback = q.clone();
+                                t.question = json!({"text":q,"frames":frames});
+                                s.save()?;
+                                emit(&format!("Needs input: {q}"));
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    if let Some(b) = &binding {
+                        // The evidence must still hold for the revision and files being edited now.
+                        if let Err(e) = crate::shots::revalidate(s, &view, b) {
+                            let q = format!("{e:#}");
+                            let t = s.d.task.as_mut().unwrap();
+                            t.shots[t.stage] = None;
+                            t.bindings[t.stage] = Value::Null;
+                            t.feedback = q.clone();
+                            t.question = json!({"text":q,"frames":[]});
+                            s.save()?;
+                            emit(&format!("Stopped before applying: {q}"));
+                            return Ok(true);
+                        }
+                        ensure!(
+                            json!(action) == b["action"],
+                            "The step differs from its verified shot choice"
+                        );
+                    }
                     let commands = editor::commands(&action, &view)?;
                     let label = current.context("Missing milestone")?;
                     progress(s, "Verify", "Applying edit and checking FilmCraft readback");
@@ -1014,13 +1102,45 @@ pub fn run_in(
                         .unwrap_or_else(|| {
                             json!(crate::footage::supporting(&excerpts, &action, &view))
                         });
-                    view = s.edit_with_evidence(
+                    let looker = match (&binding, crate::shots::Reader::find(model.as_ref())) {
+                        (Some(b), Some(r)) if b["request"]["words"].as_array().is_some_and(|w| !w.is_empty()) => Some(crate::shots::Looker::new(&s.current(), r)?),
+                        (Some(b), None) if b["request"]["words"].as_array().is_some_and(|w| !w.is_empty()) => {
+                            bail!("The edited picture must be read before it is kept, but nothing here can read on-screen text. Nothing was changed.")
+                        }
+                        _ => None,
+                    };
+                    let check = |edited: &std::path::Path, after: &Value| -> Result<Value> {
+                        match (&looker, &binding) {
+                            (Some(l), Some(b)) => {
+                                progress_line("Reading the edited timeline where the new picture is");
+                                crate::shots::check_picture(l, edited, after, b)
+                            }
+                            _ => Ok(Value::Null),
+                        }
+                    };
+                    let applied = s.edit_checked(
                         &commands,
                         label,
                         Some(&action),
                         Some(&view),
                         evidence,
-                    )?;
+                        Some(&check),
+                    );
+                    view = match applied {
+                        Ok(v) => v,
+                        // A verified shot that fails its readback or rendered check is not retried:
+                        // the same binding would fail the same way. The last revision stays current.
+                        Err(e) if binding.is_some() => {
+                            let q = format!("{e:#}");
+                            let t = s.d.task.as_mut().unwrap();
+                            t.feedback = q.clone();
+                            t.question = json!({"text":q,"frames":[]});
+                            s.save()?;
+                            emit(&format!("Stopped: {q}"));
+                            return Ok(true);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     progress(s, "Verify", &format!("Verified: {label}"));
                     Ok(false)
                 }

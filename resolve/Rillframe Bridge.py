@@ -10,7 +10,7 @@ import time
 import traceback
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 TRANSFORMS = (
     "Pan Tilt ZoomX ZoomY ZoomGang RotationAngle AnchorPointX AnchorPointY Pitch Yaw FlipX FlipY "
     "CropLeft CropRight CropTop CropBottom CropSoftness CropRetain CompositeMode Opacity "
@@ -175,11 +175,17 @@ class Bridge:
             "tracks": {"video": 0, "audio": 0},
             "fps": 0.0,
             "duration": 0.0,
+            "width": 0,
+            "height": 0,
+            "timelines": self.timeline_names(project),
         }
+        view.update(self.product())
         if not timeline:
             return view
         rate = self.fps(timeline)
         view["fps"] = rate
+        view["width"] = int(number(timeline.GetSetting("timelineResolutionWidth")))
+        view["height"] = int(number(timeline.GetSetting("timelineResolutionHeight")))
         view["tracks"] = {k: int(timeline.GetTrackCount(k)) for k in ("video", "audio")}
         view["duration"] = self.seconds(timeline, timeline.GetEndFrame())
         for kind, index, item in self.items(timeline):
@@ -193,6 +199,8 @@ class Bridge:
                     "end": self.seconds(timeline, item.GetEnd()),
                     "sourceIn": round(number(item.GetLeftOffset()) / rate, 4),
                     "media": uid(source, source.GetName()) if source else None,
+                    "generated": not source,
+                    "text": None if source else self.title_text(item),
                 }
             )
         for frame, marker in sorted((timeline.GetMarkers() or {}).items()):
@@ -537,12 +545,338 @@ class Bridge:
         self.resolve.OpenPage(name)
         return {}
 
-    # Only Rillframe itself sends these two; the agent's own operations never carry files.
+
+    # -- the application and its project ------------------------------------------------
+    def product(self):
+        """Which Resolve this is. Studio and the free version differ in what they can encode."""
+        def ask(name, fallback):
+            try:
+                return getattr(self.resolve, name)() or fallback
+            except Exception:
+                return fallback
+
+        name = str(ask("GetProductName", "DaVinci Resolve"))
+        return {
+            "product": name,
+            "version": str(ask("GetVersionString", "")),
+            "edition": "studio" if "studio" in name.lower() else "free",
+            "bridge": VERSION,
+        }
+
+    def timeline_names(self, project):
+        names = []
+        try:
+            for index in range(1, int(project.GetTimelineCount() or 0) + 1):
+                timeline = project.GetTimelineByIndex(index)
+                if timeline:
+                    names.append(timeline.GetName())
+        except Exception:
+            pass
+        return names
+
+    def title_text(self, item):
+        try:
+            comp = item.GetFusionCompByIndex(1)
+            for tool in (comp.GetToolList(False, "TextPlus") or {}).values():
+                return str(tool.GetInput("StyledText") or "")
+        except Exception:
+            pass
+        return None
+
+    def open_project(self, op):
+        """Make the named Resolve project current, creating it when asked."""
+        name = str(op.get("name") or "").strip()
+        if not name:
+            raise Problem("Name the Resolve project.")
+        manager = self.resolve.GetProjectManager()
+        if not manager:
+            raise Problem("Resolve's project manager is not available.")
+        current = manager.GetCurrentProject()
+        made = False
+        if not current or current.GetName() != name:
+            project = manager.LoadProject(name)
+            if not project and op.get("create"):
+                project = manager.CreateProject(name)
+                made = bool(project)
+            if not project:
+                raise Problem(
+                    "Resolve could not open the project %s. Save the project that is open, then open %s "
+                    "from Resolve's Project Manager and try again." % (name, name)
+                )
+        project = self.project()
+        wanted = op.get("timeline")
+        if wanted and (not project.GetCurrentTimeline() or project.GetCurrentTimeline().GetName() != wanted):
+            for index in range(1, int(project.GetTimelineCount() or 0) + 1):
+                timeline = project.GetTimelineByIndex(index)
+                if timeline and timeline.GetName() == wanted:
+                    project.SetCurrentTimeline(timeline)
+        return {"project": project.GetName(), "created": made}
+
+    def save_project(self, _op):
+        self.project()
+        if not self.resolve.GetProjectManager().SaveProject():
+            raise Problem("Resolve could not save the project. Save it with Ctrl+S in Resolve.")
+        return {"saved": True}
+
+    def still(self, op):
+        """Write the frame at a time to an image file, for review outside Resolve."""
+        self.playhead(op)
+        path = str(op.get("path") or "")
+        export = getattr(self.project(), "ExportCurrentFrameAsStill", None)
+        if not path or not export or not export(path) or not os.path.isfile(path):
+            raise Problem(
+                "This Resolve cannot write a still from a script. Review the frame in Resolve's viewer."
+            )
+        return {"path": path}
+
+    def export_timeline(self, op):
+        path = str(op.get("path") or "")
+        kind = getattr(self.resolve, "EXPORT_FCP_7_XML", None)
+        if not path or kind is None:
+            raise Problem("This Resolve cannot export timeline XML from a script. Use File > Export > Timeline.")
+        timeline = self.timeline()
+        none = getattr(self.resolve, "EXPORT_NONE", None)
+        done = timeline.Export(path, kind, none) if none is not None else timeline.Export(path, kind)
+        if not done or not os.path.isfile(path):
+            raise Problem("Resolve could not export the timeline. Use File > Export > Timeline and choose FCP 7 XML.")
+        return {"path": path, "timeline": timeline.GetName()}
+
+    # -- Deliver ------------------------------------------------------------------------
+    FAMILIES = {"h264": "H264", "hevc": "H265", "prores": "PRORES", "dnxhr": "DNXHR", "av1": "AV1"}
+    HARDWARE = ("NVIDIA", "AMD", "INTEL", "QSV", "VAAPI", "NVENC")
+
+    def render_api(self, project):
+        missing = [
+            name
+            for name in ("GetRenderFormats", "GetRenderCodecs", "SetCurrentRenderFormatAndCodec",
+                         "SetRenderSettings", "AddRenderJob", "StartRendering", "GetRenderJobStatus")
+            if not hasattr(project, name)
+        ]
+        if missing:
+            raise Problem("This Resolve does not offer render scripting (%s)." % ", ".join(missing))
+
+    def codecs(self, project):
+        """Every container Resolve offers here with the codecs it can encode into it."""
+        found = {}
+        for label, extension in (project.GetRenderFormats() or {}).items():
+            rows = project.GetRenderCodecs(extension) or {}
+            if rows:
+                found[str(extension)] = {"label": str(label), "codecs": {str(k): str(v) for k, v in rows.items()}}
+        return found
+
+    def capabilities(self, _op):
+        info = self.product()
+        info["platform"] = os.name
+        project = self.project()
+        info["project"] = project.GetName()
+        try:
+            self.render_api(project)
+            info["formats"] = self.codecs(project)
+            info["render"] = bool(info["formats"])
+        except Problem as problem:
+            info["formats"], info["render"], info["renderProblem"] = {}, False, str(problem)
+        try:
+            info["presets"] = [str(p) for p in (project.GetRenderPresetList() or [])]
+        except Exception:
+            info["presets"] = []
+        info["still"] = hasattr(project, "ExportCurrentFrameAsStill")
+        info["timelineExport"] = hasattr(self.resolve, "EXPORT_FCP_7_XML")
+        return info
+
+    def pick_codec(self, project, op):
+        """Choose the container and codec for a request and say what was substituted."""
+        formats = self.codecs(project)
+        if not formats:
+            raise Problem("Resolve lists no render formats in this project.")
+        notes = []
+        exact = op.get("codec")
+        if exact:
+            for extension, row in formats.items():
+                if exact in row["codecs"].values() and op.get("container") in (None, extension):
+                    return extension, exact, notes
+            raise Problem("Resolve does not offer the codec %s here." % exact)
+        family = str(op.get("family") or "h264").lower()
+        key = self.FAMILIES.get(family)
+        if not key:
+            raise Problem("Codec families: " + ", ".join(sorted(self.FAMILIES)))
+        wanted = {"h264": ["mp4", "mov"], "hevc": ["mp4", "mov"], "av1": ["mp4"]}.get(family, ["mov", "mxf", "mxf_op1a"])
+        if op.get("container"):
+            wanted = [op["container"]] + [w for w in wanted if w != op["container"]]
+        hardware = str(op.get("hardware") or "auto") != "off"
+        profile = "".join(ch for ch in str(op.get("profile") or "").upper() if ch.isalnum())
+        for extension in wanted:
+            row = formats.get(extension)
+            if not row:
+                continue
+            ranked = []
+            for label, codec in row["codecs"].items():
+                plain = "".join(ch for ch in (codec + label).upper() if ch.isalnum())
+                if key not in plain:
+                    continue
+                accelerated = any(tag in plain for tag in self.HARDWARE)
+                score = (2 if accelerated == hardware else 0) + (1 if profile and profile in plain else 0)
+                ranked.append((score, label, codec, accelerated))
+            if not ranked:
+                continue
+            ranked.sort(key=lambda r: -r[0])
+            _, label, codec, accelerated = ranked[0]
+            if extension != wanted[0]:
+                notes.append("%s is not available in .%s here; using .%s." % (family, wanted[0], extension))
+            if hardware and not accelerated and family in ("h264", "hevc", "av1"):
+                notes.append("Resolve lists no separate hardware encoder for %s; %s was used." % (family, label))
+            if not hardware and accelerated:
+                notes.append("Only a hardware encoder is offered for %s; %s was used." % (family, label))
+            if profile and profile not in "".join(ch for ch in (codec + label).upper() if ch.isalnum()):
+                notes.append("The %s profile is not offered; %s was used." % (op.get("profile"), label))
+            return extension, codec, notes
+        offered = sorted({label for row in formats.values() for label in row["codecs"]})
+        raise Problem(
+            "This Resolve cannot encode %s. It offers: %s." % (family, ", ".join(offered) or "nothing")
+        )
+
+    def render_start(self, op):
+        """Queue one Deliver job for the current timeline and start it. Returns at once."""
+        project, timeline = self.project(), self.timeline()
+        self.render_api(project)
+        if project.IsRenderingInProgress():
+            raise Problem("Resolve is already rendering. Wait for it to finish or stop it on the Deliver page.")
+        folder, name = str(op.get("dir") or ""), str(op.get("name") or "")
+        if not os.path.isdir(folder) or not name or os.sep in name:
+            raise Problem("Choose an existing destination folder and a file name.")
+        extension, codec, notes = self.pick_codec(project, op)
+        if not project.SetCurrentRenderFormatAndCodec(extension, codec):
+            raise Problem("Resolve refused the format .%s with codec %s." % (extension, codec))
+        first, last = int(timeline.GetStartFrame()), int(timeline.GetEndFrame()) - 1
+        if last < first:
+            raise Problem("The Resolve timeline is empty.")
+        groups = [{"TargetDir": folder, "CustomName": name}]
+        if op.get("start") is not None or op.get("end") is not None:
+            mark_in = self.frame(timeline, op.get("start") or 0)
+            mark_out = min(last, self.frame(timeline, op["end"]) - 1) if op.get("end") is not None else last
+            if mark_in > mark_out:
+                raise Problem("The export range is empty.")
+            groups.append({"SelectAllFrames": False, "MarkIn": mark_in, "MarkOut": mark_out})
+        else:
+            groups.append({"SelectAllFrames": True})
+        audio = op.get("audio") is not False
+        groups.append({"ExportVideo": not op.get("audioOnly"), "ExportAudio": audio})
+        optional = []
+        if op.get("width") and op.get("height"):
+            optional.append(({"FormatWidth": int(op["width"]), "FormatHeight": int(op["height"])}, "frame size"))
+        if op.get("fps"):
+            optional.append(({"FrameRate": float(op["fps"])}, "frame rate"))
+        if op.get("bitrateKbps"):
+            optional.append(({"VideoQuality": int(op["bitrateKbps"])}, "bitrate"))
+        elif op.get("quality"):
+            optional.append(({"VideoQuality": str(op["quality"])}, "quality"))
+        if op.get("alpha"):
+            optional.append(({"ExportAlpha": True}, "alpha channel"))
+        if audio:
+            if op.get("audioCodec"):
+                optional.append(({"AudioCodec": str(op["audioCodec"])}, "audio codec"))
+            if op.get("audioBits"):
+                optional.append(({"AudioBitDepth": int(op["audioBits"])}, "audio bit depth"))
+            if op.get("audioRate"):
+                optional.append(({"AudioSampleRate": int(op["audioRate"])}, "audio sample rate"))
+        for group in groups:
+            if not project.SetRenderSettings(group):
+                raise Problem("Resolve refused the render settings %s." % ", ".join(sorted(group)))
+        for group, label in optional:
+            if not project.SetRenderSettings(group):
+                notes.append("Resolve kept its own %s; the requested value was refused." % label)
+        job = project.AddRenderJob()
+        if not job:
+            raise Problem("Resolve could not add the job to the render queue.")
+        started = project.StartRendering([job], False)
+        if started is False:
+            project.DeleteRenderJob(job)
+            raise Problem("Resolve could not start the render.")
+        now = project.GetCurrentRenderFormatAndCodec() or {}
+        return {
+            "job": str(job),
+            "container": str(now.get("format") or extension),
+            "codec": str(now.get("codec") or codec),
+            "path": self.job_path(project, job) or os.path.join(folder, name + "." + extension),
+            "notes": notes,
+            "timeline": timeline.GetName(),
+        }
+
+    def job_row(self, project, job):
+        for row in project.GetRenderJobList() or []:
+            if str(row.get("JobId")) == str(job):
+                return row
+        return None
+
+    def job_path(self, project, job):
+        row = self.job_row(project, job) or {}
+        if row.get("TargetDir") and row.get("OutputFilename"):
+            return os.path.join(str(row["TargetDir"]), str(row["OutputFilename"]))
+        return None
+
+    def render_status(self, op):
+        project = self.project()
+        job = str(op.get("job") or "")
+        row = self.job_row(project, job)
+        if row is None:
+            raise Problem("That render job is no longer in Resolve's queue.")
+        status = project.GetRenderJobStatus(job) or {}
+        return {
+            "status": str(status.get("JobStatus") or "").lower(),
+            "percent": number(status.get("CompletionPercentage")),
+            "remainingMs": number(status.get("EstimatedTimeRemainingInMs")),
+            "error": str(status.get("Error") or ""),
+            "path": self.job_path(project, job),
+            "videoCodec": str(row.get("VideoCodec") or ""),
+            "audioCodec": str(row.get("AudioCodec") or ""),
+            "width": int(number(row.get("FormatWidth"))),
+            "height": int(number(row.get("FormatHeight"))),
+            "fps": number(row.get("FrameRate")),
+        }
+
+    def render_cancel(self, op):
+        project = self.project()
+        if project.IsRenderingInProgress():
+            project.StopRendering()
+        return {"stopped": True}
+
+    def render_forget(self, op):
+        self.project().DeleteRenderJob(str(op.get("job") or ""))
+        return {}
+
+    # -- handing a generated clip to another editor ---------------------------------------
+    def isolate(self, op):
+        """Leave only one clip's video track enabled, so a render shows that clip alone."""
+        timeline = self.timeline()
+        kind, index, item = self.find_item(timeline, op.get("clip"))
+        if kind != "video":
+            raise Problem("Only picture clips can be rendered on their own.")
+        states = []
+        for other in range(1, int(timeline.GetTrackCount("video")) + 1):
+            states.append(bool(timeline.GetIsTrackEnabled("video", other)))
+            timeline.SetTrackEnable("video", other, other == index)
+        return {
+            "tracks": states,
+            "start": self.seconds(timeline, item.GetStart()),
+            "end": self.seconds(timeline, item.GetEnd()),
+        }
+
+    def restore_tracks(self, op):
+        timeline = self.timeline()
+        for position, state in enumerate(op.get("tracks") or []):
+            if position < int(timeline.GetTrackCount("video")):
+                timeline.SetTrackEnable("video", position + 1, bool(state))
+        return {}
+
+    # Only Rillframe itself sends these; the agent's own operations never carry files.
     def import_media(self, op):
-        made = self.project().GetMediaPool().ImportMedia([str(p) for p in op.get("paths") or []])
+        paths = [str(p) for p in op.get("paths") or []]
+        made = self.project().GetMediaPool().ImportMedia(paths)
         if not made:
-            raise Problem("Resolve could not import those files.")
-        return {"media": [self.media_info(m) for m in made]}
+            raise Problem(
+                "Resolve could not import those files. The free version of Resolve for Linux cannot read "
+                "H.264, HEVC or AAC; transcode to DNxHR or ProRes with PCM audio, or use Resolve Studio."
+            )
+        return {"media": [self.media_info(m) for m in made], "skipped": max(0, len(paths) - len(made))}
 
     def import_timeline(self, op):
         path = Path(str(op.get("path")))
@@ -577,6 +911,17 @@ class Bridge:
         "page": page,
         "import_media": import_media,
         "import_timeline": import_timeline,
+        "capabilities": capabilities,
+        "open_project": open_project,
+        "save_project": save_project,
+        "still": still,
+        "export_timeline": export_timeline,
+        "render_start": render_start,
+        "render_status": render_status,
+        "render_cancel": render_cancel,
+        "render_forget": render_forget,
+        "isolate": isolate,
+        "restore_tracks": restore_tracks,
     }
 
     def handle(self, request):
@@ -638,5 +983,31 @@ def serve(resolve, folder=None, idle_exit=None, poll=0.2):
     print("Rillframe Bridge stopped.")
 
 
+def external():
+    """Connect from outside Resolve. Only Resolve Studio with external scripting set to Local accepts this."""
+    import sys
+
+    roots = [
+        os.environ.get("RESOLVE_SCRIPT_API"),
+        "/opt/resolve/Developer/Scripting",
+        "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting",
+        os.path.join(os.environ.get("PROGRAMDATA", ""), "Blackmagic Design", "DaVinci Resolve", "Support", "Developer", "Scripting"),
+    ]
+    for root in roots:
+        if root and os.path.isdir(os.path.join(root, "Modules")):
+            sys.path.append(os.path.join(root, "Modules"))
+    try:
+        import DaVinciResolveScript as module  # noqa: N813
+    except Exception:
+        return None
+    return module.scriptapp("Resolve")
+
+
 if __name__ == "__main__":
-    serve(resolve)  # noqa: F821 - Resolve supplies `resolve` to scripts run from its menu
+    try:
+        app = resolve  # noqa: F821 - Resolve supplies `resolve` to scripts run from its menu
+    except NameError:
+        app = external()
+        if not app:
+            raise SystemExit(3)
+    serve(app)

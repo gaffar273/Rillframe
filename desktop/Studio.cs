@@ -174,16 +174,30 @@ partial class Desk
         Click("ProjectMenu", Sessions);
         Click("Deliver", Delivery);
         Click("Settings", Settings);
-        Click("Native", Checkout);
-        Click("Resolve", () => Export("resolve", null));
+        Click("Native", () => { if (IsResolve) ConnectResolve(); else Checkout(); });
+        Click("Resolve", () => TransferDialog(IsResolve ? "filmcraft" : "resolve"));
         Click("SampleButton", delegate { Create(true, null); });
-        Click("Split", delegate { Edit(Data.Obj("op", "split", "at", pos), "Split at " + Timecode(pos)); });
+        Click("Split", delegate {
+            if (IsResolve)
+                ResolveOps("Split at " + Timecode(pos), Data.Obj("op", "split", "at", pos));
+            else
+                Edit(Data.Obj("op", "split", "at", pos), "Split at " + Timecode(pos));
+        });
         Click("Marker", async delegate {
             var s = await Ask("Add marker", "Marker name", "Marker");
-            if (!String.IsNullOrWhiteSpace(s))
+            if (String.IsNullOrWhiteSpace(s))
+                return;
+            if (IsResolve)
+                ResolveOps("Marker · " + s, Data.Obj("op", "marker", "at", pos, "text", s));
+            else
                 Edit(Data.Obj("op", "marker", "at", pos, "text", s), "Marker · " + s);
         });
         Click("Undo", delegate {
+            if (IsResolve)
+            {
+                Say("Resolve keeps its own undo history: press Ctrl+Z in Resolve.");
+                return;
+            }
             int i = (int)Data.Num(state, "head");
             if (i > 0)
                 Restore(i - 1);
@@ -289,6 +303,7 @@ partial class Desk
         {
             await Boot();
         };
+        StartLink();
         Snapshots();
     }
     // Development aid for checking the interface without a screenshot tool: with
@@ -311,6 +326,7 @@ partial class Desk
                 var lines = File.ReadAllLines(commands);
                 File.Delete(commands);
                 foreach (var line in lines.Where(l => l.Trim().Length > 0))
+                try
                 {
                     var parts = line.Trim().Split(' ', 3);
                     var controls = (life == null ? new List<Window> { w } : life.Windows.ToList())
@@ -323,12 +339,52 @@ partial class Desk
                         if (b != null)
                             b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     }
-                    else if (parts[0] == "text" && parts.Length > 2)
+                    else if (parts[0] == "text" && parts.Length > 1)
                     {
                         var box = controls.OfType<TextBox>().FirstOrDefault(x => x.Name == parts[1]);
                         if (box != null)
-                            box.Text = parts[2];
+                            box.Text = parts.Length > 2 ? parts[2] : "";
                     }
+                    else if (parts[0] == "pick" && parts.Length > 1)
+                        scriptedPicks.Enqueue(line.Trim().Substring(5)); // answers the next file or folder picker
+                    else if (parts[0] == "check" && parts.Length > 2)
+                    {
+                        var toggle = controls.OfType<ToggleButton>().FirstOrDefault(x => x.Name == parts[1]);
+                        if (toggle != null)
+                            toggle.IsChecked = parts[2] == "true";
+                    }
+                    else if (parts[0] == "select" && parts.Length > 2)
+                    {
+                        var combo = controls.OfType<ComboBox>().FirstOrDefault(x => x.Name == parts[1]);
+                        var item = combo == null ? null : combo.Items.Cast<object>().FirstOrDefault(x => Convert.ToString(x).StartsWith(parts[2]));
+                        if (item != null)
+                            combo.SelectedItem = item;
+                    }
+                    else if (parts[0] == "clip" && parts.Length > 1)
+                    {
+                        selected = long.Parse(parts[1], CultureInfo.InvariantCulture);
+                        selectedRid = Selected == null ? "" : Data.Str(Selected, "rid");
+                        BuildInspector();
+                        Draw();
+                    }
+                    else if (parts[0] == "config" && parts.Length > 2)
+                    {
+                        // A model connection without the dialog: "config base http://…", "config vision true".
+                        bool flag;
+                        config[parts[1]] = Boolean.TryParse(parts[2], out flag) ? (object)flag : parts[2];
+                        Enable();
+                    }
+                    else if (parts[0] == "seek" && parts.Length > 1)
+                        Seek(double.Parse(parts[1], CultureInfo.InvariantCulture));
+                    else if (parts[0] == "bin" && parts.Length > 1)
+                        bin.SelectedItem = bin.Items.Cast<ListBoxItem>().FirstOrDefault(x => Data.Str((J)x.Tag, "name") == line.Trim().Substring(4));
+                    else if (parts[0] == "edit" && parts.Length > 1)
+                        Edit(Data.ParseMap(line.Trim().Substring(5)), "Scripted edit"); // a timeline action as JSON
+                }
+                catch (Exception ex)
+                {
+                    // A bad scripted line must not stop the automation timer.
+                    Say("Automation line failed: " + ex.Message);
                 }
             }
             var request = Path.Combine(folder, "request");
@@ -379,10 +435,12 @@ partial class Desk
                     config[kv.Key] = kv.Value;
             }
             ShowProjects();
-            library = await Engine.Call(Data.Obj("cmd", "catalog"), null);
-            Say(String.IsNullOrEmpty(Data.Str(found, "filmcraft"))
-                    ? "FilmCraft was not found. Install it or set FILMCRAFT_PATH and FILMCRAFT_CLI_PATH."
-                    : "");
+            // Projects open and list without either editor; each editor is needed only for its own projects.
+            bool filmcraft = Flag(EditorInfo("filmcraft"), "installed"), resolve = Flag(EditorInfo("resolve"), "installed");
+            if (filmcraft)
+                library = await Engine.Call(Data.Obj("cmd", "catalog"), null);
+            Say(filmcraft || resolve ? ""
+                : "Neither FilmCraft nor DaVinci Resolve was found. Your projects are listed below; install an editor to work on them.");
         });
     }
     void Save()
@@ -471,15 +529,24 @@ partial class Desk
     }
     void Enable()
     {
-        Ui<Button>("Native").Content = live == null ? "FilmCraft ↗" : "●  FilmCraft live";
-        Tip(Ui<Button>("Native"), live == null ? "Open a visible FilmCraft window for live editing"
-                                              : "Bring the linked FilmCraft window forward");
-        foreach (var key in new[] { "ProjectMenu", "Deliver", "Settings", "Import", "Append", "Split", "Marker", "Undo",
-                                    "Native", "Resolve", "SampleButton", "SaveProjectButton" })
+        bool rs = IsResolve, on = Connected;
+        Ui<Button>("Native").Content = rs ? (on ? "●  Resolve connected" : "Connect Resolve ↗") : live == null ? "FilmCraft ↗" : "●  FilmCraft live";
+        Tip(Ui<Button>("Native"), rs ? (on ? "Bring DaVinci Resolve forward" : "Start or connect to DaVinci Resolve")
+                                  : live == null ? "Open a visible FilmCraft window for live editing"
+                                                 : "Bring the linked FilmCraft window forward");
+        Ui<Button>("Resolve").Content = rs ? "Transfer to FilmCraft…" : "Transfer to Resolve…";
+        Tip(Ui<Button>("Resolve"), "Copy this timeline to the other editor. Nothing is transferred unless you ask.");
+        foreach (var key in new[] { "ProjectMenu", "Settings", "Native", "SaveProjectButton" })
             Ui<Button>(key).IsEnabled = !busy;
+        foreach (var key in new[] { "Import", "Append", "Split", "Marker", "Undo", "Resolve", "SampleButton" })
+            Ui<Button>(key).IsEnabled = !busy && on;
+        // A disconnected Resolve project can still be exported by hand, with Rillframe's steps.
+        Ui<Button>("Deliver").IsEnabled = !busy && (on || rs);
+        Ui<Button>("SampleButton").IsVisible = !rs;
         Ui<Grid>("Launcher").IsEnabled = !busy;
-        Ui<Button>("Play").IsEnabled = !busy && Dur > 0;
-        Ui<TextBlock>("Connection").Text = Data.Str(config, "mode") == "api" ? "●  API model" : "●  Local model";
+        Ui<Button>("Play").IsEnabled = !busy && Dur > 0 && on;
+        Ui<TextBlock>("Connection").Text = (rs ? (on ? "●  " + ResolveLabel() : "○  Resolve not connected") : on ? "●  FilmCraft" : "○  FilmCraft not found")
+                                           + "      " + (Data.Str(config, "mode") == "api" ? "●  API model" : "●  Local model");
     }
     void Apply(J data)
     {
@@ -488,19 +555,30 @@ partial class Desk
         sample = Rows(data, "history").Any(r => Data.Str(r, "label") == "Assembled sample sequence");
         Ui<Button>("ProjectMenu").Content = Data.Str(data, "name") + "  ▾";
         w.Title = Data.Str(data, "name") + " | Rillframe";
+        if (IsResolve)
+        {
+            // Resolve renumbers nothing but Rillframe's row numbers shift, so follow the clip itself.
+            var same = Rows(timeline, "clips").FirstOrDefault(x => Data.Str(x, "rid") == selectedRid);
+            selected = same == null ? -1 : (long)Data.Num(same, "id");
+        }
         if (Selected == null)
         {
             var c = Rows(timeline, "clips").FirstOrDefault(x => Data.Str(x, "track").StartsWith("V"));
             if (c != null)
                 selected = (long)Data.Num(c, "id");
         }
+        selectedRid = Selected == null ? "" : Data.Str(Selected, "rid");
         pos = Math.Max(0, Math.Min(pos, Math.Max(0, Dur - 1 / Fps)));
         Ui<StackPanel>("Empty").IsVisible = Dur <= 0;
         if (Dur <= 0)
             frame.Source = null;
         var settings = Data.Map(Data.Get(timeline, "settings"));
-        Ui<TextBlock>("Format").Text = String.Format(CultureInfo.InvariantCulture, "{0} × {1}    /    {2:0.###} fps",
-                                                     Data.Str(settings, "width"), Data.Str(settings, "height"), Fps);
+        Ui<TextBlock>("Format").Text = Data.Num(settings, "width") <= 0 ? (IsResolve ? "No timeline yet" : "")
+            : String.Format(CultureInfo.InvariantCulture, "{0} × {1}    /    {2:0.###} fps",
+                            Data.Str(settings, "width"), Data.Str(settings, "height"), Fps);
+        Ui<TextBlock>("EmptyHint").Text = !Connected ? "Connect the project's editor to see its timeline."
+            : IsResolve ? "Import footage, then append a clip to start a timeline in Resolve."
+                        : "Import footage or open the sample edit.";
         Ui<TextBlock>("Duration").Text = Timecode(Dur);
         PositionText();
         FillBin();
@@ -508,7 +586,7 @@ partial class Desk
         Draw();
         Enable();
     }
-    async Task NewSession(bool demo, string name, string existing)
+    async Task NewSession(bool demo, string name, string existing, J choice = null)
     {
         string dir = Path.Combine(
             home, "Sessions",
@@ -519,6 +597,11 @@ partial class Desk
         var q = Data.Obj("cmd", demo ? "sample" : "create", "session", dir, "name", name ?? "Sintel");
         if (existing != null)
             q["existing"] = existing;
+        if (choice != null)
+        {
+            q["editor"] = Data.Str(choice, "editor");
+            q["adopt"] = Data.Get(choice, "adopt");
+        }
         var data = await Engine.Call(q, null);
         EnterProject(dir, data);
         if (demo)
@@ -526,14 +609,13 @@ partial class Desk
     }
     async void Create(bool demo, string existing)
     {
-        string name = demo               ? "Sintel"
-                      : existing == null ? await Ask("New sequence", "Sequence name", "Untitled sequence")
-                                         : Path.GetFileNameWithoutExtension(existing);
+        J choice = demo || existing != null ? null : await AskProject();
+        string name = demo ? "Sintel" : existing == null ? Data.Str(choice, "name") : Path.GetFileNameWithoutExtension(existing);
         if (String.IsNullOrWhiteSpace(name))
             return;
-        await Work("Creating sequence", async delegate {
-            await NewSession(demo, name, existing);
-            Say("Sequence ready");
+        await Work("Creating project", async delegate {
+            await NewSession(demo, name, existing, choice);
+            Say(!IsResolve ? "Project ready" : Connected ? "Project ready in " + ResolveLabel() : Data.Str(Connection, "guidance"));
         });
     }
     static List<FilePickerFileType> Types(params string[] spec)
@@ -550,6 +632,8 @@ partial class Desk
     }
     async Task<string[]> PickFiles(TopLevel owner, string title, bool many, string start, params string[] types)
     {
+        if (scriptedPicks.Count > 0)
+            return scriptedPicks.Dequeue().Split('|');
         var options = new FilePickerOpenOptions { Title = title, AllowMultiple = many, FileTypeFilter = Types(types) };
         if (!String.IsNullOrEmpty(start) && Directory.Exists(start))
             options.SuggestedStartLocation = await owner.StorageProvider.TryGetFolderFromPathAsync(start);
@@ -571,6 +655,14 @@ partial class Desk
         Item(menu, "Save project   Ctrl+S", SaveProject);
         Item(menu, "Save project as…", SaveProjectAs);
         menu.Items.Add(new Separator());
+        if (IsResolve)
+        {
+            Item(menu, Connected ? "Refresh from Resolve" : "Connect to Resolve", () => { if (Connected) RefreshResolve(); else ConnectResolve(); });
+            Item(menu, "Transfer this timeline to FilmCraft…", () => TransferDialog("filmcraft"));
+            OpenMenu(menu, "ProjectMenu");
+            return;
+        }
+        Item(menu, "Transfer this timeline to DaVinci Resolve…", () => TransferDialog("resolve"));
         Item(menu, "Read manual FilmCraft edits…", async delegate {
             string p = await OpenFile("FilmCraft project", "*.fcproj", lastCheckout);
             if (p != null)
@@ -614,70 +706,6 @@ partial class Desk
         m.Placement = PlacementMode.BottomEdgeAlignedLeft;
         m.ShowAt(Ui<Button>(anchor));
     }
-    void Delivery()
-    {
-        var m = new MenuFlyout();
-        foreach (var pair in new[] { new[] { "H.264 · MP4", "h264" }, new[] { "HEVC · MP4", "hevc" },
-                                     new[] { "ProRes · MOV", "prores" }, new[] { "DNxHR · MOV", "dnxhr" },
-                                     new[] { "Audio mix · WAV", "wav" } })
-        {
-            var p = pair;
-            Item(m, p[0], () => Export("export", p[1]));
-        }
-        m.Items.Add(new Separator());
-        Item(m, "Timeline XML for Premiere / Resolve", () => Export("xml", null));
-        Item(m, "Send to DaVinci Resolve", () => Export("resolve", null));
-        OpenMenu(m, "Deliver");
-    }
-    async void Export(string command, string format)
-    {
-        await Work(format == null ? "Preparing editable timeline" : "Rendering " + format, async delegate {
-            var result = await Call(command, "format", format);
-            var path = Data.Str(result, "path");
-            Say("Saved " + path);
-            if (command == "export")
-            {
-                Platform.Reveal(path);
-                return;
-            }
-            var panel = Stack();
-            var dialog = Dialog(command == "resolve" ? "DaVinci Resolve" : "Timeline XML", 530, 420, panel);
-            bool imported = Convert.ToBoolean(Data.Get(result, "imported"));
-            Section(panel, imported ? "Timeline open in Resolve" : "Editable timeline ready");
-            if (command == "resolve" && !imported)
-            {
-                Hint(panel, "In your Resolve project, choose Workspace → Scripts → Rillframe Import Timeline. Resolve " +
-                                "loads newly installed menu scripts on startup.");
-                Hint(panel, "You can also press Ctrl+Shift+I in Resolve and select the XML below.");
-            }
-            var location = Field(panel, "Timeline XML", path);
-            location.IsReadOnly = true;
-            foreach (var entry in Data.Rows(result, "report"))
-                Hint(panel, Convert.ToString(entry));
-            panel.Children.Add(ButtonOf("Copy XML path", async delegate {
-                if (w.Clipboard != null)
-                    await w.Clipboard.SetTextAsync(path);
-            }));
-            panel.Children.Add(ButtonOf(Platform.Windows ? "Show file in Explorer" : "Show file in folder",
-                                        delegate { Platform.Reveal(path); }));
-            var editor = Data.Str(result, "editor");
-            if (command == "resolve" && File.Exists(editor))
-            {
-                panel.Children.Add(ButtonOf("Open DaVinci Resolve", delegate {
-                    dialog.Close();
-                    var active = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(editor)).FirstOrDefault();
-                    if (active == null || !Platform.Raise(active))
-                    {
-                        if (active == null)
-                            Process.Start(new ProcessStartInfo(editor) { UseShellExecute = false });
-                        else
-                            Say("Resolve is already open. Switch to its window.");
-                    }
-                }, true));
-            }
-            await dialog.ShowDialog(w);
-        });
-    }
     async void Import()
     {
         var files = await PickFiles(w, "Import media", true, null, "Video, audio and images",
@@ -686,15 +714,18 @@ partial class Desk
         if (files.Length == 0)
             return;
         await Work("Importing media", async delegate {
-            Apply(await Call("add", "paths", files));
+            var data = await Call("add", "paths", files);
+            Apply(data);
             await LoadThumbnails(Rows(timeline, "media")
                 .Where(m => files.Any(p => Path.GetFileName(p) == Data.Str(m, "name"))));
-            Say("Media imported");
+            int skipped = (int)Data.Num(Data.Map(Data.Get(data, "imported")), "skipped");
+            Say(skipped > 0 ? "Media imported. Resolve could not read " + skipped + " of the files." : "Media imported");
         });
     }
     async Task LoadThumbnails(IEnumerable<J> sources)
     {
-        foreach (var source in sources)
+        // Thumbnails are FilmCraft renders; a Resolve project never asks FilmCraft for anything.
+        foreach (var source in IsResolve || !Connected ? Enumerable.Empty<J>() : sources)
         {
             if (Data.Str(source, "type") == "Audio" || Thumb(source) != null)
                 continue;
@@ -806,6 +837,15 @@ partial class Desk
             return;
         }
         var m = (J)li.Tag;
+        if (IsResolve)
+        {
+            var place = Data.Obj("op", "place", "media", Data.Str(m, "rid"), "at", Dur);
+            if (Data.Str(timeline, "name").Length == 0)
+                ResolveOps("Append " + Data.Str(m, "name"), Data.Obj("op", "new_timeline", "name", Data.Str(state, "name")), place);
+            else
+                ResolveOps("Append " + Data.Str(m, "name"), place);
+            return;
+        }
         Edit(Data.Obj("op", "place", "item", Data.Num(m, "id"), "at", Dur, "source", 0, "duration",
                       Data.Num(m, "duration")),
              "Append " + Data.Str(m, "name"));
@@ -905,7 +945,7 @@ partial class Desk
     }
     async void Preview()
     {
-        if (busy || playing || Dur <= 0 || closing)
+        if (busy || playing || Dur <= 0 || closing || !Connected)
             return;
         int token = seekToken;
         try
@@ -988,6 +1028,13 @@ partial class Desk
     {
         if (busy || Dur <= 0)
             return;
+        if (IsResolve)
+        {
+            // Rillframe shows review stills from Resolve; moving pictures play in Resolve's viewer.
+            Say("Playback runs in Resolve's viewer: press Space there.");
+            ResolvePage("edit");
+            return;
+        }
         if (playing)
         {
             StopPlayback();

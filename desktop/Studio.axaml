@@ -19,11 +19,11 @@
    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
     <Image Width="28" Height="28" Source="{StaticResource RillframeMark}"/>
     <TextBlock FontSize="20" FontWeight="SemiBold" Margin="10,0,22,0" VerticalAlignment="Center" Text="Rillframe"/>
-    <Button Name="ProjectMenu" Background="#202529" MaxWidth="190" ToolTip.Tip="Sessions, revisions and editor handoff">Session ▾</Button>
+    <Button Name="ProjectMenu" Background="#202529" MaxWidth="190" ToolTip.Tip="Projects, revisions and transfer">Session ▾</Button>
    </StackPanel>
    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
     <Button Name="Native" ToolTip.Tip="Open the complete FilmCraft editor" Background="Transparent">FilmCraft ↗</Button>
-    <Button Name="Resolve" ToolTip.Tip="Send the editable timeline to DaVinci Resolve" Background="Transparent">Resolve ↗</Button>
+    <Button Name="Resolve" ToolTip.Tip="Copy this timeline to the other editor" Background="Transparent">Transfer to Resolve…</Button>
     <Button Name="Settings" Background="Transparent" ToolTip.Tip="Model connection">Model</Button>
     <Button Name="Deliver" Background="#A2E6C8" Foreground="#10251E" FontWeight="SemiBold" Padding="17,7">Export  ↗</Button>
    </StackPanel>
@@ -50,7 +50,7 @@
      <Image Name="Player" IsVisible="False" Stretch="Uniform"/>
      <StackPanel Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center">
       <TextBlock FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center">Empty sequence</TextBlock>
-      <TextBlock Margin="0,7" Foreground="#96A2A7" HorizontalAlignment="Center">Import footage or open the sample edit.</TextBlock>
+      <TextBlock Name="EmptyHint" Margin="0,7" Foreground="#96A2A7" HorizontalAlignment="Center">Import footage or open the sample edit.</TextBlock>
       <Button Name="SampleButton" HorizontalAlignment="Center">Open sample edit</Button>
      </StackPanel>
     </Grid>

@@ -53,10 +53,11 @@ partial class Desk
     {
         return Convert.ToString(b.SelectedItem);
     }
-    static TextBox Field(Panel p, string title, string initial)
+    static TextBox Field(Panel p, string title, string initial, string name = null)
     {
         Section(p, title);
-        var box = new TextBox { Text = initial ?? "" };
+        // A control can only be named before it joins a window.
+        var box = new TextBox { Text = initial ?? "", Name = name };
         p.Children.Add(box);
         return box;
     }
@@ -114,6 +115,18 @@ partial class Desk
         logView = null;
         focusTime = null;
         inspector.Children.Clear();
+        if (IsResolve)
+        {
+            ResolveInspector();
+            return;
+        }
+        if (!Connected)
+        {
+            Ui<TextBlock>("InspectorTitle").Text = "FilmCraft is missing";
+            Ui<TextBlock>("Selection").Text = Data.Str(state, "name");
+            Hint(inspector, Data.Str(Connection, "guidance"));
+            return;
+        }
         Ui<TextBlock>("InspectorTitle").Text = mode == "Edit"      ? "Clip inspector"
                                                : mode == "Color"   ? "Color grading"
                                                : mode == "Effects" ? "Effects rack"
@@ -527,8 +540,13 @@ partial class Desk
         {
             Section(inspector, "Current brief");
             Hint(inspector, Data.Str(task, "brief"));
-            if (!agent && Data.Str(task, "feedback").Length > 0)
+            var asked = Data.Map(Data.Get(task, "question"));
+            if (!agent && Data.Str(asked, "text").Length > 0)
+                Question(asked);
+            else if (!agent && Data.Str(task, "feedback").Length > 0)
                 Hint(inspector, Data.Str(task, "feedback"));
+            foreach (var problem in Rows(state, "bindingProblems"))
+                Hint(inspector, "Saved shot choice " + (1 + (int)Data.Num(problem, "step")) + " no longer holds: " + Data.Str(problem, "problem"));
         }
         if (!agent)
         {
@@ -538,7 +556,7 @@ partial class Desk
             var target = Selected;
             if (target != null)
                 Hint(inspector, "Selected " + Data.Str(target,"track") + " · " + Data.Str(target,"name") + " at " + Timecode(Data.Num(target,"start")));
-            var input = new TextBox { Text = draft, MinHeight = active ? 50 : 90, MaxHeight = 150,
+            var input = new TextBox { Name = "BriefInput", Text = draft, MinHeight = active ? 50 : 90, MaxHeight = 150,
                 AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
                 VerticalContentAlignment = VerticalAlignment.Top,
                 Watermark = active ? "Optional changes to the remaining work…" : "Describe the cut, timing and changes you want…" };
@@ -619,6 +637,10 @@ partial class Desk
                     instruction.TextWrapping = TextWrapping.Wrap;
                     row.Children.Add(instruction);
                     inspector.Children.Add(row);
+                    var bindings = Data.Rows(shown, "bindings");
+                    var bound = i < bindings.Length ? Data.Map(bindings[i]) : new J();
+                    if (bound.Count > 0)
+                        Hint(inspector, Proof(bound));
                     var shot = i < shots.Length ? Data.Map(shots[i]) : new J();
                     if (shot.Count > 0) {
                         var source = Rows(timeline,"media").FirstOrDefault(m => Data.Num(m,"id") == Data.Num(shot,"item"));
@@ -647,6 +669,39 @@ partial class Desk
             inspector.Children.Add(logView);
             ActivityText();
         }
+    }
+    /// The engine's own evidence for a picture step: which file, which interval, what was read.
+    static string Proof(J bound)
+    {
+        var media = Data.Map(Data.Get(bound, "media"));
+        var seen = Data.Map(Data.Get(bound, "observation"));
+        var span = Data.Rows(bound, "interval");
+        string range = span.Length == 2 ? Convert.ToDouble(span[0], CultureInfo.InvariantCulture).ToString("0.00", CultureInfo.InvariantCulture) + "–" +
+                                          Convert.ToDouble(span[1], CultureInfo.InvariantCulture).ToString("0.00", CultureInfo.InvariantCulture) + " s" : "";
+        int rejected = Data.Rows(bound, "rejected").Length;
+        string expected = Data.Str(seen, "expected");
+        return (expected.Length > 0 ? "Checked: " + Data.Str(media, "name") + " shows “" + expected + "” from " + range + " (read by " + Data.Str(seen, "reader") + ")"
+                                    : "Source " + Data.Str(media, "name") + " from " + range + "; the brief names no on-screen text to check")
+               + (rejected > 0 ? ". " + rejected + " other source" + (rejected == 1 ? "" : "s") + " rejected." : ".");
+    }
+    /// A decision the engine needs, with the frames that make it concrete.
+    void Question(J asked)
+    {
+        Section(inspector, "Rillframe needs a decision");
+        var text = Label(Data.Str(asked, "text"), 12, Ink);
+        text.TextWrapping = TextWrapping.Wrap;
+        text.TextTrimming = TextTrimming.None;
+        inspector.Children.Add(text);
+        foreach (var frame in Rows(asked, "frames"))
+        {
+            string path = Data.Str(frame, "path");
+            if (!File.Exists(path))
+                continue;
+            inspector.Children.Add(new Image { Source = Bitmap(path), Height = 96, Stretch = Stretch.Uniform, Margin = new Thickness(0, 6, 0, 2),
+                                               HorizontalAlignment = HorizontalAlignment.Left });
+            Hint(inspector, Data.Str(frame, "name") + " at " + Data.Num(frame, "seconds").ToString("0.00", CultureInfo.InvariantCulture) + " s reads “" + Data.Str(frame, "text") + "”");
+        }
+        Hint(inspector, "Answer in Additional direction below, then choose Update plan with direction.");
     }
     void ActivityText()
     {
@@ -731,6 +786,11 @@ partial class Desk
     {
         if (busy)
             return;
+        if (IsResolve && !Connected)
+        {
+            Say(Data.Str(Connection, "guidance"));
+            return;
+        }
         bool resume = Data.Get(state, "task") != null;
         string text = draft.Trim();
         if (!resume && text.Length == 0)
@@ -760,7 +820,11 @@ partial class Desk
             }));
             draft = "";
             Apply(r);
-            Record(Data.Get(r, "task") == null ? "Review passed · run complete" :
+            var ran = Data.Map(Data.Get(r, "run"));
+            bool asking = Data.Str(Data.Map(Data.Get(Data.Map(Data.Get(r, "task")), "question")), "text").Length > 0;
+            Record(ran.Count > 0 ? Data.Str(ran, "result") + " · " + Data.Str(ran, "finding") :
+                   asking ? "Needs your decision · see the agent panel" :
+                   Data.Get(r, "task") == null ? "Review passed · run complete" :
                    planOnly ? "Plan saved · ready to review" : "Run paused · checkpoint saved");
         }, true);
     }
@@ -787,7 +851,9 @@ partial class Desk
                                Background = BrushOf("#1B2023"),
                                Foreground = Ink,
                                Icon = w.Icon };
-        win.Content = new ScrollViewer { Content = panel, Margin = new Thickness(22, 14, 22, 16),
+        // The inner margin keeps fields clear of the scroll bar.
+        panel.Margin = new Thickness(0, 0, 14, 0);
+        win.Content = new ScrollViewer { Content = panel, Margin = new Thickness(22, 14, 8, 16),
                                          VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         return win;
     }

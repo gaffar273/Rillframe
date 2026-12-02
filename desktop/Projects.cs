@@ -29,6 +29,7 @@ partial class Desk
             recentPaths.RemoveRange(24, recentPaths.Count - 24);
         live = null;
         selected = -1;
+        selectedRid = "";
         pos = 0;
         zoom = 1;
         phase = "";
@@ -43,7 +44,8 @@ partial class Desk
         Ui<Grid>("Workspace").IsVisible = true;
         Apply(data);
         Save();
-        Say(Data.Get(data, "task") == null ? "Project ready" : "Saved editing run ready to resume");
+        Say(!Connected ? Data.Str(Connection, "guidance")
+            : Data.Get(data, "task") == null ? "Project ready" : "Saved editing run ready to resume");
     }
 
     void ShowProjects()
@@ -74,9 +76,11 @@ partial class Desk
             int revisions = Data.Rows(document, "history").Length;
             var open = ButtonOf(title, () => OpenSession(target));
             open.Classes.Add("recent");
+            bool inResolve = Data.Str(document, "editor") == "resolve";
             open.Content = RecentRow(title,
-                Data.Get(document, "task") == null
-                    ? revisions + (revisions == 1 ? " saved revision" : " saved revisions") : "Editing run in progress",
+                inResolve ? "DaVinci Resolve   ·   " + Data.Str(Data.Map(Data.Get(document, "resolve")), "project")
+                : "FilmCraft   ·   " + (Data.Get(document, "task") == null
+                    ? revisions + (revisions == 1 ? " saved revision" : " saved revisions") : "Editing run in progress"),
                 File.GetLastWriteTime(manifest).ToString("dd MMM yyyy", CultureInfo.InvariantCulture));
             Tip(open, title + Environment.NewLine + target);
             AutomationProperties.SetName(open, title);
@@ -146,7 +150,9 @@ partial class Desk
     async void OpenSession(string path)
     {
         await Work("Opening project", async delegate {
-            var data = await Engine.Call(Data.Obj("cmd", "status", "session", path), null);
+            // Reopening restores the project's own editor: the saved FilmCraft revision, or the
+            // Resolve project and timeline this project was last working in.
+            var data = await Engine.Call(Data.Obj("cmd", "status", "session", path, "reopen", true), null);
             EnterProject(path, data);
             await LoadThumbnails(Rows(timeline, "media").Take(32));
         });
@@ -155,13 +161,20 @@ partial class Desk
     async void SaveProject()
     {
         await Work("Saving project", async delegate {
-            await Call("save", "draft", draft);
-            Say("Project saved to " + session);
+            var saved = await Call("save", "draft", draft);
+            Say(!IsResolve ? "Project saved to " + session
+                : Flag(saved, "resolveSaved") ? "Saved in Rillframe and in the Resolve project"
+                : "Brief saved. Resolve is not connected, so save the Resolve project in Resolve.");
         });
     }
 
     async void SaveProjectAs()
     {
+        if (IsResolve)
+        {
+            Say("This timeline lives in Resolve. Duplicate the project in Resolve's Project Manager, then create a Rillframe project that uses it.");
+            return;
+        }
         var options = new FilePickerSaveOptions { Title = "Save project as a new folder",
             SuggestedFileName = Path.GetFileName(session) + " copy", ShowOverwritePrompt = false };
         var parent = Path.GetDirectoryName(session);
