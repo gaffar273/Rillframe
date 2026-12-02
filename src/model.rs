@@ -457,6 +457,20 @@ impl Model {
         Ok(description.chars().take(480).collect())
     }
 
+    /// Transcribe the text visible in one image. The model is told nothing about the edit, the
+    /// file or what text is expected, so its answer can serve as independent evidence.
+    pub fn read_text(&self, png: &[u8]) -> Result<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        ensure!(self.vision, "This model cannot read images");
+        let parts = json!([
+            {"type":"text","text":"Write out the text that is visible in this image, exactly as written, in reading order. Do not describe the image and do not guess at text you cannot read. If no text is visible, return an empty string. Return JSON with a text string."},
+            {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",STANDARD.encode(png))}}
+        ]);
+        let schema = json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false});
+        let answer = self.request("You transcribe text from images.", parts, schema)?;
+        Ok(answer["text"].as_str().unwrap_or("").chars().take(400).collect())
+    }
+
     fn request(&self, system: &str, content: Value, schema: Value) -> Result<Value> {
         let mut b = json!({"model":self.id,"temperature":0.1,"max_tokens":2000,"messages":[{"role":"system","content":system},{"role":"user","content":content}]});
         if self.local {

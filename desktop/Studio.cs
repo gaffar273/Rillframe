@@ -326,6 +326,7 @@ partial class Desk
                 var lines = File.ReadAllLines(commands);
                 File.Delete(commands);
                 foreach (var line in lines.Where(l => l.Trim().Length > 0))
+                try
                 {
                     var parts = line.Trim().Split(' ', 3);
                     var controls = (life == null ? new List<Window> { w } : life.Windows.ToList())
@@ -359,12 +360,31 @@ partial class Desk
                         if (item != null)
                             combo.SelectedItem = item;
                     }
+                    else if (parts[0] == "clip" && parts.Length > 1)
+                    {
+                        selected = long.Parse(parts[1], CultureInfo.InvariantCulture);
+                        selectedRid = Selected == null ? "" : Data.Str(Selected, "rid");
+                        BuildInspector();
+                        Draw();
+                    }
+                    else if (parts[0] == "config" && parts.Length > 2)
+                    {
+                        // A model connection without the dialog: "config base http://…", "config vision true".
+                        bool flag;
+                        config[parts[1]] = Boolean.TryParse(parts[2], out flag) ? (object)flag : parts[2];
+                        Enable();
+                    }
                     else if (parts[0] == "seek" && parts.Length > 1)
                         Seek(double.Parse(parts[1], CultureInfo.InvariantCulture));
                     else if (parts[0] == "bin" && parts.Length > 1)
                         bin.SelectedItem = bin.Items.Cast<ListBoxItem>().FirstOrDefault(x => Data.Str((J)x.Tag, "name") == line.Trim().Substring(4));
                     else if (parts[0] == "edit" && parts.Length > 1)
                         Edit(Data.ParseMap(line.Trim().Substring(5)), "Scripted edit"); // a timeline action as JSON
+                }
+                catch (Exception ex)
+                {
+                    // A bad scripted line must not stop the automation timer.
+                    Say("Automation line failed: " + ex.Message);
                 }
             }
             var request = Path.Combine(folder, "request");

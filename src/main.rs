@@ -286,6 +286,8 @@ fn run(v: Value) -> Result<Value> {
                 t.operations.truncate(t.stage);
                 t.shots.truncate(t.stage);
                 t.shot_evidence.truncate(t.stage);
+                t.bindings.truncate(t.stage);
+                t.question = Value::Null;
                 t.reviewing = false;
                 t.repair_passes = 0;
                 t.feedback.clear();
@@ -304,24 +306,7 @@ fn run(v: Value) -> Result<Value> {
                 s.begin_focused(field(&v, "brief")?, focus)?;
             } else if let Some(note) = v["note"].as_str().filter(|v| !v.trim().is_empty()) {
                 let focus = cutline_engine::project::capture_focus(&s, &v["focus"])?;
-                let t = s.d.task.as_mut().context("No active brief")?;
-                t.directions.push(json!({"note":note,"previousFocus":t.focus,"previousPendingPlan":&t.plan[t.stage..],"newFocus":focus}));
-                if !focus.is_null() {
-                    t.focus = focus;
-                }
-                t.edit_scope = None;
-                t.brief.push_str("\nUser clarification: ");
-                t.brief.push_str(note);
-                t.plan.truncate(t.stage);
-                t.operations.truncate(t.stage);
-                t.shots.truncate(t.stage);
-                t.shot_evidence.truncate(t.stage);
-                t.reviewing = false;
-                t.repair_passes = 0;
-                t.offset = 0;
-                t.feedback.clear();
-                s.d.draft.clear();
-                s.save()?;
+                s.direct(note, focus)?;
             }
             let pause = dir.join("pause.request");
             if pause.exists() {

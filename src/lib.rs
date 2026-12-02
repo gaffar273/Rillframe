@@ -12,4 +12,5 @@ pub mod native;
 pub mod project;
 pub mod proposal;
 pub mod resolve;
+pub mod shots;
 pub mod transfer;

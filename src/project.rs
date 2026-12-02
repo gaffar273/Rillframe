@@ -45,6 +45,16 @@ pub struct Task {
     pub shots: Vec<Option<editor::Action>>,
     #[serde(default)]
     pub shot_evidence: Vec<Value>,
+    /// For picture steps: the verified binding (destination, source file and interval, and what
+    /// was read there), aligned with `plan`. Preview, execution and acceptance consume it.
+    #[serde(default)]
+    pub bindings: Vec<Value>,
+    /// Sources already checked and rejected for this brief, so they are not read again.
+    #[serde(default)]
+    pub attempts: Vec<Value>,
+    /// The decision the engine needs from the user, with frames to show when it has them.
+    #[serde(default)]
+    pub question: Value,
     pub stage: usize,
     pub steps: Vec<Value>,
     pub feedback: String,
@@ -258,10 +268,25 @@ impl Session {
         before: Option<&Value>,
         evidence: Value,
     ) -> Result<Value> {
+        self.edit_checked(commands, label, action, before, evidence, None)
+    }
+
+    /// Apply an edit in a new revision and record it only after the readback and `check` (which
+    /// sees the edited project file and its readback) pass. Otherwise the new file is removed and
+    /// the previous revision stays current.
+    pub fn edit_checked(
+        &mut self,
+        commands: &[Value],
+        label: &str,
+        action: Option<&editor::Action>,
+        before: Option<&Value>,
+        evidence: Value,
+        check: Option<&dyn Fn(&Path, &Value) -> Result<Value>>,
+    ) -> Result<Value> {
         let p = self.fresh();
         // Transcripts, mixer and bin changes are real edits that the timeline summary cannot show.
         let quiet = matches!(action, Some(editor::Action::Native { commands }) if crate::native::invisible(commands));
-        let work = || -> Result<(Value, Vec<Value>)> {
+        let work = || -> Result<(Value, Vec<Value>, Value)> {
             let reports = if let Some(live) = crate::live::active() {
                 if let (
                     Some(
@@ -288,9 +313,13 @@ impl Session {
             if let (Some(a), Some(old)) = (action, before) {
                 editor::verify(a, old, &state)?;
             }
-            Ok((state, reports))
+            let seen = match check {
+                Some(check) => check(&p, &state)?,
+                None => Value::Null,
+            };
+            Ok((state, reports, seen))
         };
-        let (state, reports) = match work() {
+        let (state, reports, seen) = match work() {
             Ok(s) => s,
             Err(e) => {
                 let _ = fs::remove_file(p);
@@ -317,7 +346,12 @@ impl Session {
             if matches!(a, editor::Action::Native { .. }) {
                 step["result"] = json!(crate::native::brief(&reports, 900));
             }
-
+            if let Some(binding) = t.bindings.get(t.stage).filter(|b| !b.is_null()) {
+                step["binding"] = binding.clone();
+            }
+            if !seen.is_null() {
+                step["renderedCheck"] = seen.clone();
+            }
             t.steps.push(step);
 
             t.feedback.clear();
@@ -353,6 +387,9 @@ impl Session {
             operations: vec![],
             shots: vec![],
             shot_evidence: vec![],
+            bindings: vec![],
+            attempts: vec![],
+            question: Value::Null,
             stage: 0,
             steps: vec![],
             feedback: String::new(),
@@ -365,6 +402,30 @@ impl Session {
             views: vec![],
             probes: 0,
         });
+        self.d.draft.clear();
+        self.save()
+    }
+    /// Add the user's direction to the active brief. The pending plan, and any shot choices
+    /// bound for it, are dropped: they are planned and checked again from the new direction.
+    pub fn direct(&mut self, note: &str, focus: Value) -> Result<()> {
+        let t = self.d.task.as_mut().context("No active brief")?;
+        t.directions.push(json!({"note":note,"previousFocus":t.focus,"previousPendingPlan":&t.plan[t.stage..],"newFocus":focus}));
+        if !focus.is_null() {
+            t.focus = focus;
+        }
+        t.edit_scope = None;
+        t.brief.push_str("\nUser clarification: ");
+        t.brief.push_str(note);
+        t.plan.truncate(t.stage);
+        t.operations.truncate(t.stage);
+        t.shots.truncate(t.stage);
+        t.shot_evidence.truncate(t.stage);
+        t.bindings.truncate(t.stage);
+        t.question = Value::Null;
+        t.reviewing = false;
+        t.repair_passes = 0;
+        t.offset = 0;
+        t.feedback.clear();
         self.d.draft.clear();
         self.save()
     }
@@ -388,9 +449,22 @@ impl Session {
     }
     pub fn status(&self) -> Result<Value> {
         Ok(
-            json!({"name":self.d.name,"editor":"filmcraft","draft":self.d.draft,"history":self.d.history,"head":self.d.head,"task":self.d.task,"archive":self.d.archive.iter().rev().take(8).collect::<Vec<_>>(),"file":self.current(),"timeline":editor::inspect(&self.current())?,
+            json!({"name":self.d.name,"editor":"filmcraft","draft":self.d.draft,"bindingProblems":self.binding_problems(),"history":self.d.history,"head":self.d.head,"task":self.d.task,"archive":self.d.archive.iter().rev().take(8).collect::<Vec<_>>(),"file":self.current(),"timeline":editor::inspect(&self.current())?,
             "connection":{"alive":true},"exports":self.recent_exports()}),
         )
+    }
+    /// Saved shot choices that would be refused if applied now, checked whenever the project opens.
+    pub fn binding_problems(&self) -> Vec<Value> {
+        let Some(t) = &self.d.task else { return vec![] };
+        let pending: Vec<_> = t.bindings.iter().enumerate().skip(t.stage).filter(|(_, b)| !b.is_null()).collect();
+        if pending.is_empty() {
+            return vec![];
+        }
+        let Ok(view) = editor::inspect(&self.current()) else { return vec![] };
+        pending
+            .into_iter()
+            .filter_map(|(i, b)| crate::shots::revalidate(self, &view, b).err().map(|e| json!({"step":i,"problem":format!("{e:#}")})))
+            .collect()
     }
     pub fn recent_exports(&self) -> Vec<&Value> {
         self.d.exports.iter().rev().take(12).collect()

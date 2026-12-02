@@ -199,6 +199,13 @@ pub fn resolve(s: &mut Session, token: &str, accept: bool) -> Result<()> {
             proposal["base"] == s.d.history[s.d.head].file && proposal["task"] == json!(s.d.task),
             "The revision or plan has changed. Preview the current plan before applying it."
         );
+        // The preview was built from verified shot choices. Their sources must still be the files
+        // that were read, and their destinations must still be where they were checked.
+        let pending = s.d.task.as_ref().context("Missing original plan")?;
+        let now = editor::inspect(&s.current())?;
+        for binding in pending.bindings.iter().skip(pending.stage).filter(|b| !b.is_null()) {
+            crate::shots::revalidate(s, &now, binding)?;
+        }
         let stage = Session::open(&dir)?;
         let mut task: Task = serde_json::from_value(
             stage
