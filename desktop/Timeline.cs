@@ -223,6 +223,7 @@ partial class Desk
             {
                 var c = (J)b.Tag;
                 selected = (long)Data.Num(c, "id");
+                selectedRid = Data.Str(c, "rid");
                 BuildInspector();
                 break;
             }

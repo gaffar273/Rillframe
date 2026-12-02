@@ -15,7 +15,15 @@ fn run(v: Value) -> Result<Value> {
         cutline_engine::live::configure(&v["live"])?;
     }
     if op == "discover" {
-        return Ok(model::defaults());
+        let mut found = model::defaults();
+        found["editors"] = cutline_engine::editors::detect();
+        return Ok(found);
+    }
+    if op == "editors" {
+        return Ok(cutline_engine::editors::detect());
+    }
+    if op == "resolve_alive" {
+        return Ok(json!({"alive": cutline_engine::resolve::alive()}));
     }
     if op == "resolve_status" {
         let alive = cutline_engine::resolve::alive();
@@ -87,12 +95,34 @@ fn run(v: Value) -> Result<Value> {
         return s.status();
     }
     if op == "create" {
+        if v["editor"] == "resolve" {
+            // A Resolve project needs neither FilmCraft nor a running Resolve to be created.
+            let adopt = v["adopt"] == true;
+            let current = if adopt {
+                Some(
+                    cutline_engine::resolve::inspect()
+                        .context("To use the project that is open in Resolve, Resolve must be connected")?["project"]
+                        .as_str()
+                        .context("Open a project in Resolve first")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let mut s = Session::new_resolve(&dir, field(&v, "name")?, current.as_deref())?;
+            return cutline_engine::resolve::status(&mut s, false);
+        }
         let s = Session::new(
             &dir,
             field(&v, "name")?,
             v["existing"].as_str().map(Path::new),
         )?;
         return s.status();
+    }
+    if op == "export_cancel" {
+        ensure!(dir.join("session.json").is_file(), "Missing session");
+        fs::write(cutline_engine::export::cancel_file(&dir), b"cancel")?;
+        return Ok(json!({}));
     }
     if op == "resolve_agent" {
         // Works in the open Resolve project; the session folder only holds the run log.
@@ -113,8 +143,41 @@ fn run(v: Value) -> Result<Value> {
         return Ok(json!({}));
     }
     let mut s = Session::open(&dir)?;
+    if s.d.is_resolve() {
+        if op == "preview" {
+            // The still is written by Resolve; the project is not held while it works.
+            let at = v["seconds"].as_f64().unwrap_or(0.);
+            ensure!(at.is_finite() && at >= 0., "Invalid preview time");
+            let p = s.output("png")?;
+            drop(s);
+            return cutline_engine::resolve::still(at, &p);
+        }
+        return cutline_engine::resolve::command(&mut s, op, &v);
+    }
+    if editor::locate("filmcraft-cli").is_none() {
+        // The project stays listed, readable and saveable while its editor is missing.
+        let guidance = "FilmCraft was not found on this computer. Install it, or set FILMCRAFT_PATH and FILMCRAFT_CLI_PATH, to edit and export this project. The project and its export history stay available here.";
+        match op {
+            "status" => return Ok(s.offline_status(guidance)),
+            "save" => {
+                s.d.draft = field(&v, "draft")?.to_owned();
+                s.save()?;
+                return Ok(s.offline_status(guidance));
+            }
+            _ => bail!("{guidance}"),
+        }
+    }
     match op {
         "status" => return s.status(),
+        "export_options" => return cutline_engine::export::options(&mut s),
+        "export" => {
+            let mut out = cutline_engine::export::run(&mut s, &v)?;
+            out["status"] = s.status()?;
+            return Ok(out);
+        }
+        "transfer" => {
+            return cutline_engine::transfer::to_resolve(&s, &v, v["to"] == "resolve");
+        }
         "measure_mix" => {
             let start = v["at"].as_f64().context("Missing start time")?;
             let end = (start + v["duration"].as_f64().unwrap_or(3.)).min(
@@ -322,67 +385,6 @@ fn run(v: Value) -> Result<Value> {
                 .spawn()?;
             return Ok(json!({"path":p}));
         }
-        "xml" | "resolve" => {
-            let p = s.output("xml")?;
-            let info = editor::transfer(&s.current(), &p)?;
-            let mut message = String::new();
-            let mut imported = false;
-            if op == "resolve" {
-                // fuscript runs with the SDK and Python/Lua runtime supplied by Resolve.
-                let direct = || -> Result<()> {
-                    let host =
-                        editor::locate("Resolve").context("Resolve executable unavailable")?;
-                    let name = format!("fuscript{}", std::env::consts::EXE_SUFFIX);
-                    // Windows keeps fuscript beside Resolve; Linux keeps it in libs/Fusion.
-                    let tool = [
-                        host.with_file_name(&name),
-                        host.parent()
-                            .and_then(Path::parent)
-                            .map(|root| root.join("libs").join("Fusion").join(&name))
-                            .unwrap_or_default(),
-                    ]
-                    .into_iter()
-                    .find(|p| p.is_file())
-                    .context("Resolve's fuscript is unavailable")?;
-                    let mut script = tempfile::Builder::new().suffix(".lua").tempfile()?;
-                    use std::io::Write;
-                    writeln!(script,"local r=bmd.scriptapp('Resolve'); local pm=r and r:GetProjectManager(); local pr=pm and pm:GetCurrentProject(); local mp=pr and pr:GetMediaPool(); local t=mp and mp:ImportTimelineFromFile(os.getenv('CUTLINE_TIMELINE'), {{importSourceClips=true}}); if t then pr:SetCurrentTimeline(t); r:OpenPage('edit'); print('CUTLINE_IMPORTED') end")?;
-                    let r = editor::hidden(&tool)
-                        .arg("-l")
-                        .arg("lua")
-                        .arg(script.path())
-                        .env("CUTLINE_TIMELINE", &p)
-                        .stdin(Stdio::null())
-                        .output()?;
-                    ensure!(
-                        String::from_utf8_lossy(&r.stdout).contains("CUTLINE_IMPORTED"),
-                        "No active Resolve scripting connection"
-                    );
-                    Ok(())
-                };
-                // The bridge inside Resolve works in the free version; fuscript needs Studio.
-                let result = if cutline_engine::resolve::alive() {
-                    cutline_engine::resolve::call(&[json!({"op":"import_timeline","path":p})])
-                        .map(|_| ())
-                } else {
-                    direct()
-                };
-                imported = result.is_ok();
-                if !imported {
-                    // Read by the Rillframe Import Timeline menu script inside Resolve.
-                    let transfer_dir = cutline_engine::resolve::dir();
-                    fs::create_dir_all(&transfer_dir)?;
-                    let pointer = tempfile::NamedTempFile::new_in(&transfer_dir)?;
-                    serde_json::to_writer(pointer.as_file(), &json!({"path":p}))?;
-                    pointer.as_file().sync_all()?;
-                    pointer.persist(transfer_dir.join("latest.json"))?;
-                }
-                message=match result{Ok(())=>"Imported into the active Resolve project.".into(),Err(_)=>"Open a Resolve project and choose File > Import > Timeline to import the saved XML.".into()};
-            }
-            return Ok(
-                json!({"path":p,"report":info["report"],"message":message,"imported":imported,"editor":editor::locate("Resolve")}),
-            );
-        }
         "lut" => {
             s.idle()?;
             let path = Path::new(field(&v, "path")?);
@@ -488,33 +490,6 @@ fn run(v: Value) -> Result<Value> {
                 ],
                 None,
             )?;
-            return Ok(json!({"path":p}));
-        }
-        "export" => {
-            let format = v["format"].as_str().unwrap_or("h264");
-            let ext = match format {
-                "h264" | "hevc" => "mp4",
-                "prores" | "dnxhr" => "mov",
-                "wav" => "wav",
-                _ => bail!("Unknown export format"),
-            };
-            let p = s.output(ext)?;
-            let result = editor::cli(
-                Some(&s.current()),
-                None,
-                &[
-                    "export",
-                    p.to_str().context("Invalid output path")?,
-                    "--format",
-                    format,
-                ],
-                None,
-            );
-            if let Err(e) = result {
-                let _ = fs::remove_file(&p);
-                return Err(e);
-            }
-            ensure!(fs::metadata(&p)?.len() > 0, "Empty render");
             return Ok(json!({"path":p}));
         }
         _ => bail!("Unknown engine command"),

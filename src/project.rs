@@ -75,6 +75,21 @@ pub struct Document {
     pub archive: Vec<Value>,
     #[serde(default)]
     pub draft: String,
+    /// Which editor owns the timeline: "filmcraft" (also every project saved before this
+    /// field existed) or "resolve".
+    #[serde(default)]
+    pub editor: String,
+    /// For Resolve projects: the Resolve project and timeline, and the last view read from it.
+    #[serde(default)]
+    pub resolve: Value,
+    /// Exports started from this project, newest last, so a failed one can be retried.
+    #[serde(default)]
+    pub exports: Vec<Value>,
+}
+impl Document {
+    pub fn is_resolve(&self) -> bool {
+        self.editor == "resolve"
+    }
 }
 pub struct Session {
     pub dir: PathBuf,
@@ -88,9 +103,18 @@ fn lock(dir: &Path) -> Result<File> {
         .read(true)
         .write(true)
         .open(dir.join(".writer"))?;
-    f.try_lock_exclusive()
-        .context("Session is busy in another window")?;
-    Ok(f)
+    // A quick background read (a status refresh, a preview frame) may hold the project for a
+    // moment; wait for it rather than fail the user's action.
+    let started = std::time::Instant::now();
+    loop {
+        match f.try_lock_exclusive() {
+            Ok(()) => return Ok(f),
+            Err(_) if started.elapsed() < std::time::Duration::from_secs(4) => {
+                std::thread::sleep(std::time::Duration::from_millis(40))
+            }
+            Err(e) => return Err(e).context("This project is busy with another operation. Wait for it to finish, then try again"),
+        }
+    }
 }
 impl Session {
     pub fn new(dir: &Path, name: &str, existing: Option<&Path>) -> Result<Self> {
@@ -108,6 +132,9 @@ impl Session {
                 task: None,
                 archive: vec![],
                 draft: String::new(),
+                editor: "filmcraft".into(),
+                resolve: Value::Null,
+                exports: vec![],
             },
         };
         let path = s.fresh();
@@ -128,13 +155,46 @@ impl Session {
         s.save()?;
         Ok(s)
     }
+    /// A project whose timeline lives in DaVinci Resolve. Nothing here needs FilmCraft, and
+    /// Resolve does not have to be running: the Resolve project is made on first connection.
+    pub fn new_resolve(dir: &Path, name: &str, resolve_project: Option<&str>) -> Result<Self> {
+        ensure!(!name.trim().is_empty(), "Name the project");
+        fs::create_dir_all(dir)?;
+        let guard = lock(dir)?;
+        ensure!(!dir.join("session.json").exists(), "Session already exists");
+        let s = Self {
+            dir: dir.to_owned(),
+            _lock: guard,
+            d: Document {
+                version: 1,
+                name: name.into(),
+                head: 0,
+                history: vec![],
+                task: None,
+                archive: vec![],
+                draft: String::new(),
+                editor: "resolve".into(),
+                resolve: json!({"project":resolve_project.unwrap_or(name),"created":resolve_project.is_some()}),
+                exports: vec![],
+            },
+        };
+        s.save()?;
+        Ok(s)
+    }
     pub fn open(dir: &Path) -> Result<Self> {
         let guard = lock(dir)?;
         let d: Document = serde_json::from_reader(File::open(dir.join("session.json"))?)?;
         ensure!(
-            d.version == 1 && d.head < d.history.len(),
+            d.version == 1 && (d.is_resolve() || d.head < d.history.len()),
             "Invalid session manifest"
         );
+        if d.is_resolve() {
+            return Ok(Self {
+                dir: dir.to_owned(),
+                d,
+                _lock: guard,
+            });
+        }
         for r in &d.history {
             ensure!(
                 Path::new(&r.file).file_name().and_then(|v| v.to_str()) == Some(&r.file)
@@ -257,6 +317,7 @@ impl Session {
             if matches!(a, editor::Action::Native { .. }) {
                 step["result"] = json!(crate::native::brief(&reports, 900));
             }
+
             t.steps.push(step);
 
             t.feedback.clear();
@@ -327,10 +388,25 @@ impl Session {
     }
     pub fn status(&self) -> Result<Value> {
         Ok(
-            json!({"name":self.d.name,"draft":self.d.draft,"history":self.d.history,"head":self.d.head,"task":self.d.task,"archive":self.d.archive.iter().rev().take(8).collect::<Vec<_>>(),"file":self.current(),"timeline":editor::inspect(&self.current())?}),
+            json!({"name":self.d.name,"editor":"filmcraft","draft":self.d.draft,"history":self.d.history,"head":self.d.head,"task":self.d.task,"archive":self.d.archive.iter().rev().take(8).collect::<Vec<_>>(),"file":self.current(),"timeline":editor::inspect(&self.current())?,
+            "connection":{"alive":true},"exports":self.recent_exports()}),
         )
     }
+    pub fn recent_exports(&self) -> Vec<&Value> {
+        self.d.exports.iter().rev().take(12).collect()
+    }
+    /// What can be shown of a FilmCraft project while FilmCraft itself is not installed.
+    pub fn offline_status(&self, guidance: &str) -> Value {
+        json!({"name":self.d.name,"editor":"filmcraft","draft":self.d.draft,"history":self.d.history,"head":self.d.head,"task":self.d.task,
+            "archive":self.d.archive.iter().rev().take(8).collect::<Vec<_>>(),"file":self.current(),
+            "timeline":{"duration":0.0,"media":[],"clips":[],"markers":[],"captions":[],"audioMixer":[],"transitions":[],"settings":{"width":0,"height":0,"frame_rate":{"num":24,"den":1}}},
+            "connection":{"alive":false,"guidance":guidance},"exports":self.recent_exports()})
+    }
     pub fn save_as(&self, dir: &Path, draft: &str) -> Result<()> {
+        ensure!(
+            !self.d.is_resolve(),
+            "This timeline lives in DaVinci Resolve. Duplicate the project in Resolve's Project Manager, then create a Rillframe project for the copy."
+        );
         ensure!(
             dir.is_absolute() && !dir.exists(),
             "Choose a new project folder name"

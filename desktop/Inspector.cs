@@ -53,10 +53,11 @@ partial class Desk
     {
         return Convert.ToString(b.SelectedItem);
     }
-    static TextBox Field(Panel p, string title, string initial)
+    static TextBox Field(Panel p, string title, string initial, string name = null)
     {
         Section(p, title);
-        var box = new TextBox { Text = initial ?? "" };
+        // A control can only be named before it joins a window.
+        var box = new TextBox { Text = initial ?? "", Name = name };
         p.Children.Add(box);
         return box;
     }
@@ -114,6 +115,18 @@ partial class Desk
         logView = null;
         focusTime = null;
         inspector.Children.Clear();
+        if (IsResolve)
+        {
+            ResolveInspector();
+            return;
+        }
+        if (!Connected)
+        {
+            Ui<TextBlock>("InspectorTitle").Text = "FilmCraft is missing";
+            Ui<TextBlock>("Selection").Text = Data.Str(state, "name");
+            Hint(inspector, Data.Str(Connection, "guidance"));
+            return;
+        }
         Ui<TextBlock>("InspectorTitle").Text = mode == "Edit"      ? "Clip inspector"
                                                : mode == "Color"   ? "Color grading"
                                                : mode == "Effects" ? "Effects rack"
@@ -731,6 +744,11 @@ partial class Desk
     {
         if (busy)
             return;
+        if (IsResolve && !Connected)
+        {
+            Say(Data.Str(Connection, "guidance"));
+            return;
+        }
         bool resume = Data.Get(state, "task") != null;
         string text = draft.Trim();
         if (!resume && text.Length == 0)
@@ -760,7 +778,9 @@ partial class Desk
             }));
             draft = "";
             Apply(r);
-            Record(Data.Get(r, "task") == null ? "Review passed · run complete" :
+            var ran = Data.Map(Data.Get(r, "run"));
+            Record(ran.Count > 0 ? Data.Str(ran, "result") + " · " + Data.Str(ran, "finding") :
+                   Data.Get(r, "task") == null ? "Review passed · run complete" :
                    planOnly ? "Plan saved · ready to review" : "Run paused · checkpoint saved");
         }, true);
     }
@@ -787,7 +807,9 @@ partial class Desk
                                Background = BrushOf("#1B2023"),
                                Foreground = Ink,
                                Icon = w.Icon };
-        win.Content = new ScrollViewer { Content = panel, Margin = new Thickness(22, 14, 22, 16),
+        // The inner margin keeps fields clear of the scroll bar.
+        panel.Margin = new Thickness(0, 0, 14, 0);
+        win.Content = new ScrollViewer { Content = panel, Margin = new Thickness(22, 14, 8, 16),
                                          VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         return win;
     }

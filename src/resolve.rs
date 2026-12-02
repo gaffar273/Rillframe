@@ -354,3 +354,237 @@ pub fn run(session: &Path, c: Config, brief: &str) -> Result<Value> {
         }
     }
 }
+
+// ---- Rillframe projects whose timeline lives in Resolve --------------------------------------
+// Nothing below starts or asks FilmCraft: session setup, status, review frames, saving and
+// export all go to Resolve through the bridge.
+
+use crate::project::Session;
+
+pub fn bridge_version() -> u64 {
+    fs::read_to_string(dir().join("bridge.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["version"].as_u64())
+        .unwrap_or(0)
+}
+pub fn one(op: Value) -> Result<Value> {
+    call(&[op])?
+        .into_iter()
+        .next()
+        .context("Resolve returned nothing")
+}
+fn current_bridge() -> Result<()> {
+    ensure!(
+        alive(),
+        "Resolve is not connected. In DaVinci Resolve choose Workspace → Scripts → Rillframe Bridge, then try again."
+    );
+    ensure!(
+        bridge_version() >= 2,
+        "The Rillframe Bridge running in Resolve is from an older Rillframe. Restart Resolve (or delete bridge.json in the transfer folder), then choose Workspace → Scripts → Rillframe Bridge again."
+    );
+    Ok(())
+}
+
+/// Make this project's Resolve project the open one and read it.
+pub fn attach(s: &mut Session, restore_timeline: bool) -> Result<Value> {
+    current_bridge()?;
+    let name = s.d.resolve["project"]
+        .as_str()
+        .unwrap_or(&s.d.name)
+        .to_owned();
+    let mut op = json!({"op":"open_project","name":name,"create":s.d.resolve["created"] != true});
+    if restore_timeline {
+        if let Some(t) = s.d.resolve["timeline"].as_str() {
+            op["timeline"] = json!(t);
+        }
+    }
+    one(op)?;
+    let view = inspect()?;
+    let r = &mut s.d.resolve;
+    r["project"] = json!(name);
+    r["created"] = json!(true);
+    if view["timeline"].is_string() {
+        r["timeline"] = view["timeline"].clone();
+    }
+    for key in ["product", "version", "edition"] {
+        r[key] = view[key].clone();
+    }
+    r["view"] = view.clone();
+    s.save()?;
+    Ok(view)
+}
+
+/// Resolve's view in the shape the desktop draws: numbered ids for selection, with Resolve's
+/// own ids kept as `rid` for the operations sent back.
+pub fn desk(view: &Value) -> Value {
+    let fps = view["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(24.);
+    let pool: Vec<&Value> = view["media"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["type"] != "Timeline")
+        .collect();
+    let media: Vec<Value> = pool.iter().enumerate()
+        .map(|(i, m)| json!({"id":i+1,"rid":m["id"],"name":m["name"],"duration":m["duration"],
+            "type": if m["type"].as_str().is_some_and(|t| t.contains("Video") || t.contains("Still")) { "Movie" } else if m["type"] == "Audio" { "Audio" } else { "Movie" }}))
+        .collect();
+    let clips: Vec<Value> = view["clips"].as_array().into_iter().flatten().enumerate()
+        .map(|(i, c)| json!({"id":i+1,"rid":c["id"],"name":c["name"],"track":c["track"],"start":c["start"],"end":c["end"],
+            "sourceIn":c["sourceIn"],"generated":c["generated"],"text":c["text"],"effects":[],
+            "item":pool.iter().position(|m| m["id"] == c["media"]).map(|p| p + 1)}))
+        .collect();
+    json!({"name":view["timeline"],"project":view["project"],"timelines":view["timelines"],"duration":view["duration"],
+        "settings":{"width":view["width"],"height":view["height"],"frame_rate":{"num":(fps * 1000.).round() as u64,"den":1000}},
+        "media":media,"clips":clips,"markers":view["markers"],"captions":[],"captionTracks":0,"audioMixer":[],"transitions":[]})
+}
+
+pub fn status(s: &mut Session, reopen: bool) -> Result<Value> {
+    let installed = crate::editor::locate("Resolve");
+    let connected = alive();
+    let (view, problem) = if connected {
+        match attach(s, reopen) {
+            Ok(v) => (v, None),
+            Err(e) => (s.d.resolve["view"].clone(), Some(format!("{e:#}"))),
+        }
+    } else {
+        (s.d.resolve["view"].clone(), None)
+    };
+    let guidance = match (&problem, connected, &installed) {
+        (Some(p), _, _) => p.clone(),
+        (None, true, _) => String::new(),
+        (None, false, Some(_)) => "Resolve is not connected. Start DaVinci Resolve, open any project, then choose Workspace → Scripts → Rillframe Bridge. Rillframe connects as soon as the bridge is running.".into(),
+        (None, false, None) => "DaVinci Resolve was not found on this computer. Install it, or set RESOLVE_PATH, to edit and export this project. The project and its export history stay available here.".into(),
+    };
+    Ok(json!({"name":s.d.name,"editor":"resolve","draft":s.d.draft,"history":[],"head":0,"task":Value::Null,
+        "archive":s.d.archive.iter().rev().take(8).collect::<Vec<_>>(),"file":Value::Null,
+        "timeline":desk(&view),
+        "connection":{"alive":connected && problem.is_none(),"bridge":connected,"installed":installed,"guidance":guidance,
+            "project":s.d.resolve["project"],"product":s.d.resolve["product"],"version":s.d.resolve["version"],"edition":s.d.resolve["edition"]},
+        "exports":s.recent_exports()}))
+}
+
+/// Try to reach Resolve from outside, which Resolve Studio allows when external scripting is
+/// set to Local. The free version only runs the bridge from its own Scripts menu.
+pub fn start_external() -> bool {
+    if alive() {
+        return true;
+    }
+    let script = env::var_os("CUTLINE_RESOLVE_SCRIPT").map(PathBuf::from).or_else(|| {
+        Some(env::current_exe().ok()?.parent()?.join("resolve").join("Rillframe Bridge.py"))
+    });
+    let Some(script) = script.filter(|p| p.is_file()) else {
+        return false;
+    };
+    let Some(python) = ["python3", "python"].iter().find_map(|n| crate::editor::locate(n)) else {
+        return false;
+    };
+    let Ok(mut child) = crate::editor::hidden(&python)
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(8) {
+        if alive() {
+            return true;
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+/// A frame of the Resolve timeline, written by Resolve, for review in Rillframe's monitor.
+pub fn still(at: f64, path: &Path) -> Result<Value> {
+    current_bridge()?;
+    one(json!({"op":"still","at":at,"path":path}))?;
+    Ok(json!({"path":path}))
+}
+
+/// Everything the desktop asks of a Resolve project.
+pub fn command(s: &mut Session, op: &str, v: &Value) -> Result<Value> {
+    match op {
+        "status" | "end" => status(s, v["reopen"] == true),
+        "connect" => {
+            let mut launched = false;
+            if !alive() && !start_external() && v["launch"] == true {
+                if let Some(exe) = crate::editor::locate("Resolve") {
+                    launched = std::process::Command::new(exe)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok();
+                }
+            }
+            let mut out = status(s, true)?;
+            out["launched"] = json!(launched);
+            Ok(out)
+        }
+        "save" => {
+            s.d.draft = v["draft"].as_str().unwrap_or(&s.d.draft).to_owned();
+            s.save()?;
+            let saved = if alive() {
+                attach(s, false)?;
+                one(json!({"op":"save_project"}))?;
+                true
+            } else {
+                false
+            };
+            let mut out = status(s, false)?;
+            out["resolveSaved"] = json!(saved);
+            Ok(out)
+        }
+        "add" => {
+            let paths = v["paths"].as_array().context("Select media files")?;
+            ensure!(
+                !paths.is_empty()
+                    && paths.iter().all(|p| p.as_str().is_some_and(|p| Path::new(p).is_absolute() && Path::new(p).is_file())),
+                "Select existing media files"
+            );
+            attach(s, false)?;
+            let report = one(json!({"op":"import_media","paths":paths}))?;
+            let mut out = status(s, false)?;
+            out["imported"] = report;
+            Ok(out)
+        }
+        "edit" => {
+            let ops: Vec<Op> = serde_json::from_value(v["ops"].clone()).context("Invalid Resolve operation")?;
+            ensure!(!ops.is_empty() && ops.len() <= 24, "Send between 1 and 24 operations");
+            attach(s, false)?;
+            let results = call(&wire(&ops))?;
+            let mut out = status(s, false)?;
+            out["results"] = json!(results);
+            Ok(out)
+        }
+        "run" | "resume" => {
+            attach(s, false)?;
+            let brief = v["brief"].as_str().or(v["note"].as_str()).context("Enter an editing brief")?;
+            let summary = run(&s.dir, serde_json::from_value(v["config"].clone())?, brief)?;
+            let plan: Vec<Value> = summary["steps"].as_array().into_iter().flatten().map(|r| r["step"].clone()).collect();
+            s.d.archive.push(json!({"task":{"brief":brief,"plan":plan,"stage":plan.len(),"reviews":[]},
+                "result":format!("{} · {}", summary["result"].as_str().unwrap_or(""), summary["finding"].as_str().unwrap_or("")),"at":crate::project::now()}));
+            s.d.draft.clear();
+            s.save()?;
+            let mut out = status(s, false)?;
+            out["run"] = json!({"result":summary["result"],"finding":summary["finding"]});
+            Ok(out)
+        }
+        "page" => {
+            current_bridge()?;
+            one(json!({"op":"page","name":v["name"]}))?;
+            Ok(json!({}))
+        }
+        "export_options" => crate::export::options(s),
+        "export" => crate::export::run(s, v),
+        "transfer" => crate::transfer::to_filmcraft(s, v),
+        _ => bail!("This project's timeline lives in DaVinci Resolve, so this action is done in Resolve itself."),
+    }
+}
